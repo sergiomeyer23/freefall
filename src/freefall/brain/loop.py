@@ -391,6 +391,9 @@ class Brain:
         self._turn_actions: list[str] = []
         self._prev_actions: list[str] = []
         self._repeat_streak = 0
+        # Dry-run only: every action line of the run, to see the plan start over.
+        self._run_actions: list[str] = []
+        self._restarted = False
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -1739,6 +1742,15 @@ class Brain:
         turns ran these same actions and this turn is starting a third copy."""
         i = len(self._turn_actions)
         self._turn_actions.append(cmd.as_written)
+        if self.cfg.dry_run:
+            # The screen never changes here, so a small model can write its whole
+            # plan again, turn after turn. Its first two actions showing up again
+            # means it started over.
+            seen = self._run_actions
+            seen.append(cmd.as_written)
+            self._restarted = self._restarted or (len(seen) >= 4 and seen[-2:] == seen[:2])
+            if self._restarted:
+                return True
         return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
 
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
@@ -1748,6 +1760,9 @@ class Brain:
         did not change during the turn: the same click on a wizard's Next, or
         the same scroll down a page, that keeps changing the screen is making
         progress, not stuck."""
+        if self._restarted:
+            result.status, result.summary = "done", "dry-run: the plan is complete (the model started it over)"
+            return True
         acts = self._turn_actions
         if not acts:
             return False  # a turn without actions (say, wait) neither repeats nor resets
