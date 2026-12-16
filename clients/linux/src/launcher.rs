@@ -25,17 +25,17 @@ fn bare_site(url: &str) -> Option<&str> {
     ok.then_some(url)
 }
 
+/// The desktop's menu folders, the user's first. XDG_DATA_DIRS is where
+/// Snap and Flatpak add theirs.
 fn app_dirs() -> Vec<PathBuf> {
     let home = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-    let system = [
-        "/usr/local/share",
-        "/usr/share",
-        "/var/lib/flatpak/exports/share",
-    ];
+    let system = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
     home.into_iter()
-        .chain(system.map(PathBuf::from))
+        .chain(std::env::split_paths(&system))
         .map(|d| d.join("applications"))
         .collect()
 }
@@ -119,7 +119,10 @@ pub fn open(name: &str) -> Result<String, String> {
     // The started app must not inherit the drive token or any model key, nor
     // the pipe the window reads.
     for (key, _) in std::env::vars_os() {
-        if key.to_str().is_some_and(|k| k == "FREEFALL_OWNER_TOKEN" || k.ends_with("_API_KEY")) {
+        if key
+            .to_str()
+            .is_some_and(|k| k == "FREEFALL_OWNER_TOKEN" || k.ends_with("_API_KEY"))
+        {
             cmd.env_remove(key);
         }
     }
@@ -150,9 +153,9 @@ mod tests {
             "https://x.com/a",
             "https://x.com?d=1",
             "https://x.com#d",
-            "https://u@x.com",
+            "https://u@example.com",
             "file:///etc/passwd",
-            "mailto:a@b.com",
+            "mailto:a@example.com",
             "https://-x.com",
         ] {
             assert!(resolve(bad, &none).is_err(), "{bad}");

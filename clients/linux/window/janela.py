@@ -15,8 +15,13 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Wnck", "3.0")
-gi.require_version("XApp", "1.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, Wnck, XApp  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Wnck  # noqa: E402
+
+try:  # o ícone ao lado do relógio é do Mint; sem ele a janela funciona igual
+    gi.require_version("XApp", "1.0")
+    from gi.repository import XApp
+except (ImportError, ValueError):
+    XApp = None
 
 import nucleo  # noqa: E402
 import voz  # noqa: E402
@@ -25,6 +30,16 @@ ESTADOS = {"ocioso": "Pronto", "pensando": "Pensando…", "agindo": "Agindo…",
            "pausado": "Pausado, esperando você", "ligando": "Ligando…", "fora": "Desligado"}
 CORES = {"ocioso": "#2e9e4f", "pensando": "#d98e04", "agindo": "#1c71d8",
          "pausado": "#d98e04", "ligando": "#888888", "fora": "#c01c28"}
+def tela_bloqueada():
+    """Falso também quando não há protetor de tela para perguntar."""
+    try:
+        return Gio.bus_get_sync(Gio.BusType.SESSION).call_sync(
+            "org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver", "org.cinnamon.ScreenSaver", "GetActive",
+            None, None, Gio.DBusCallFlags.NO_AUTO_START, 500, None).unpack()[0]
+    except GLib.Error:
+        return False
+
+
 CSS = b"""
 .parar { background: #c01c28; color: white; font-weight: bold; font-size: 120%; text-shadow: none; }
 .parar:hover { background: #e01b24; }
@@ -175,6 +190,9 @@ class Janela(Gtk.ApplicationWindow):
         self.atualizar_aviso()
 
     def _bandeja(self):
+        self.icone = None
+        if XApp is None:
+            return
         self.icone = XApp.StatusIcon()
         self.icone.set_name("freefall-janela")
         self.icone.set_icon_name("audio-input-microphone-symbolic")
@@ -187,6 +205,10 @@ class Janela(Gtk.ApplicationWindow):
         menu.show_all()
         self.icone.set_secondary_menu(menu)
         self.icone.connect("activate", lambda *_: self.mostrar())
+
+    def avisar_na_bandeja(self, texto):
+        if self.icone:
+            self.icone.set_tooltip_text(texto)
 
     def _seguir_janela_ativa(self):
         tela = Wnck.Screen.get_default()
@@ -455,8 +477,8 @@ class Janela(Gtk.ApplicationWindow):
         def trabalho():
             try:
                 texto, falha = voz.transcrever(pcm, motor, chave), None
-            except (OSError, ValueError) as e:
-                texto, falha = "", str(e)
+            except Exception as e:  # senão a janela fica presa em "Entendendo…"
+                texto, falha = "", str(e) or type(e).__name__
             GLib.idle_add(self.ouvi, texto, falha)
 
         threading.Thread(target=trabalho, daemon=True).start()
@@ -510,6 +532,15 @@ class Janela(Gtk.ApplicationWindow):
     def ouvi_livre(self, texto, inicio, falha):
         if not self.ouvinte:
             return False
+        if falha == voz.MICROFONE_PAROU:
+            # Desmarca sem salvar: na próxima vez as mãos livres voltam sozinhas.
+            self.ouvinte.parar()
+            self.ouvinte = None
+            self.maos.set_active(False)
+            self.atualizar_aviso()
+            self.mostrar_estado(self.estado)
+            self.erro("O microfone parou. Marque “Mãos livres” de novo para voltar a ouvir.")
+            return False
         if falha:
             if time.monotonic() - self.falha_de_voz > 60:  # sem repetir o mesmo aviso sem parar
                 self.falha_de_voz = time.monotonic()
@@ -517,6 +548,9 @@ class Janela(Gtk.ApplicationWindow):
             return False
         ordem = voz.chamado(texto)
         dito = voz.simples(texto if ordem is None else ordem)
+        # Com a tela bloqueada só "pare" vale: o agente digitaria no campo da senha.
+        if dito not in voz.PARAR and tela_bloqueada():
+            return False
         ocupado = self.tarefa or self.pendente is not None
         if self.confirmacao:
             if dito in voz.CANCELAR:
@@ -607,14 +641,14 @@ class Janela(Gtk.ApplicationWindow):
         self.cartao.show_all()
         if self.compacta:
             self._acertar_tamanho()
-        self.icone.set_tooltip_text("Freefall: esperando sua confirmação")
+        self.avisar_na_bandeja("Freefall: esperando sua confirmação")
 
     def fechar_cartao(self):
         if self.confirmacao is None:
             return
         self.confirmacao = None
         self.cartao.hide()
-        self.icone.set_tooltip_text("Freefall")
+        self.avisar_na_bandeja("Freefall")
         if self.compacta:
             self._acertar_tamanho()
 
@@ -647,6 +681,7 @@ class Janela(Gtk.ApplicationWindow):
         modo = "drive" if botao.get_active() else "dry-run"
         if modo == self.modo:
             return
+        self.pediu_real = True  # escolha feita à mão: as mãos livres não passam por cima
         if modo == "drive" and not self.ouvinte:
             dialogo = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
                                         buttons=Gtk.ButtonsType.NONE, text="Ligar a Ação real?")

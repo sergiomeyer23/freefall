@@ -1,5 +1,7 @@
 import array
+import threading
 import unittest
+from unittest import mock
 
 import voz
 
@@ -34,6 +36,38 @@ class Voz(unittest.TestCase):
         self.assertEqual(len(falas), 1)
         self.assertEqual(len(falas[0]), (3 + 5 + 9) * voz.BLOCO)
         self.assertEqual([f for f in (voz.Cortador().bloco(calmo) for _ in range(50)) if f], [])
+
+    def test_parar_com_a_fila_cheia_nao_trava(self):
+        ouvinte = voz.Ouvinte("chave", lambda *_: None)
+        ouvinte._proc = mock.Mock()
+        for _ in range(ouvinte._fila.maxsize):
+            ouvinte._fila.put_nowait((b"", 0.0))
+        ouvinte.parar()
+        self.assertIsNone(ouvinte._proc)
+
+    def test_resposta_estranha_nao_deixa_o_ouvinte_surdo(self):
+        ouvidos, chegaram = [], threading.Event()
+
+        def ao_ouvir(texto, _inicio, falha):
+            if falha != voz.MICROFONE_PAROU:
+                ouvidos.append(texto or falha)
+                if len(ouvidos) == 2:
+                    chegaram.set()
+
+        ouvinte = voz.Ouvinte("chave", ao_ouvir)
+        proc = mock.Mock()
+        fim = threading.Event()
+        proc.stdout.read = lambda _n: fim.wait() and b""
+        with mock.patch.object(voz.shutil, "which", return_value="parecord"), \
+                mock.patch.object(voz.subprocess, "Popen", return_value=proc), \
+                mock.patch.object(voz, "transcrever", side_effect=[TypeError("quebrou"), "oi"]):
+            ouvinte.comecar()
+            ouvinte._fila.put((b"", 0.0))
+            ouvinte._fila.put((b"", 0.0))
+            self.assertTrue(chegaram.wait(5))
+            ouvinte.parar()
+        fim.set()
+        self.assertEqual(ouvidos, ["quebrou", "oi"])
 
     def test_sem_configuracao_nao_envia(self):
         with self.assertRaises(ValueError):

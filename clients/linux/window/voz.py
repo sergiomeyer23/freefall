@@ -8,6 +8,7 @@ o Gemini; só o que começa com "Computador" vira pedido.
 
 import array
 import base64
+import contextlib
 import io
 import json
 import queue
@@ -28,6 +29,7 @@ PARAR = {"pare", "para", "parar", "pare tudo", "parar tudo", "cancela", "cancela
 CANCELAR = {"cancela", "cancelar", "cancele", "nao"}
 CONFIRMAR = {"confirmar", "confirmo", "confirma", "confirmado"}
 BLOCO = TAXA // 10 * 2  # 0,1 s de som
+MICROFONE_PAROU = "o microfone parou"
 
 
 class Gravador:
@@ -172,18 +174,19 @@ class Ouvinte:
         def ouvir():
             cortador = Cortador()
             while bloco := proc.stdout.read(BLOCO):
-                if (pcm := cortador.bloco(bloco)) and not self._fila.full():
-                    self._fila.put((pcm, cortador.inicio))
+                if pcm := cortador.bloco(bloco):
+                    with contextlib.suppress(queue.Full):  # atrasado: a fala é descartada
+                        self._fila.put_nowait((pcm, cortador.inicio))
             if self._proc is proc:
-                self._ao_ouvir("", 0.0, "o microfone parou")
+                self._ao_ouvir("", 0.0, MICROFONE_PAROU)
 
         def entender():
             while (item := self._fila.get()) is not None and self._proc is proc:
                 pcm, inicio = item
                 try:
                     texto, falha = transcrever(pcm, "gemini", self._chave), None
-                except (OSError, ValueError) as e:
-                    texto, falha = "", str(e)
+                except Exception as e:  # uma resposta estranha não pode deixar o ouvinte surdo
+                    texto, falha = "", str(e) or type(e).__name__
                 if self._proc is proc and (texto or falha):
                     self._ao_ouvir(texto, inicio, falha)
 
@@ -200,9 +203,9 @@ class Ouvinte:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
             proc.kill()
-        while not self._fila.empty():
-            self._fila.get_nowait()
-        self._fila.put(None)
+        # Acorda quem espera. Com a fila cheia ele já vai acordar, e sai.
+        with contextlib.suppress(queue.Full):
+            self._fila.put_nowait(None)
 
 
 def _wav(pcm):
