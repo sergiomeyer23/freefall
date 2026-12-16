@@ -72,6 +72,15 @@ _RISKY_WORDS = (
     "envie|apague|apagar|exclua|excluir|compre|pague|publique|transfira|senha|pagamento|"
     "finalizar compra|cancelar inscrição|enviando|envio|excluindo|exclusão|apagando|pagando|pagamentos|"
     "comprando|senhas|remover|removendo|"  # pt
+    # pt-BR as people ask for it: the imperative in both forms, the infinitive
+    # of loan words, the recycle bin, Pix, orders and signing in.
+    "apaga|apagam|apaguem|exclui|excluam|deleta|deletar|deletem|deletando|remova|removam|lixeira|lixo|"
+    "esvazie|esvaziar|esvazia|limpe|limpar|limpa|formate|formatar|formata|desinstale|desinstalar|desinstala|"
+    "mande|mandem|mandando|responda|responde|responder|respondendo|encaminhe|encaminha|encaminhar|"
+    "encaminhando|poste|posta|postar|postando|submeta|submeter|envie(?:m)?|"
+    "finalize|finaliza|finalizar|(?:feche|fecha|fechar|faça|faz|fazer|confirme|confirma|confirmar)"
+    " (?:o |um |meu )?pedido|pix|transfere|transferência|assine|assina|assinar|assinatura|"
+    "(?:entre|entra|entrar) (?:na|em) (?:minha |sua )?conta|logar|logue|loga|"  # pt-BR
     "отправь|отправить|удали|удалить|купи|купить|оплати|оплатить|опубликуй|опубликовать|переведи|перевести|"
     "отправка|удаление|стереть|оплата|пароль|войти|вход|отписаться|заказать|оформить заказ|"
     "отправки|отправляю|отправлять|отправляет|отправьте|удаления|удаляю|удалять|удаляет|удалите|оплаты|"

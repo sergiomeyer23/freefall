@@ -31,6 +31,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from urllib.parse import quote_plus
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
@@ -56,6 +57,56 @@ _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
+# "abra o youtube": the whole request, nothing after the name, else the model
+# plans it. Sites open by address; apps by the name the desktop menu has.
+_ABRIR = re.compile(r"(?:por favor,?\s+)?(?:abra|abre|abrir)\s+(?:(?:o|a)\s+)?(.+?)(?:,?\s+por favor)?[.!]*", re.I)
+_ABRIR_NOMES = {
+    "youtube": "https://youtube.com",
+    "gmail": "https://mail.google.com",
+    "google": "https://google.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "firefox": "Firefox",
+    "navegador": "Firefox",
+    "calculadora": "Calculator",
+}
+# "pesquisar X" opens the results page: nothing is typed, no Return, so the
+# gate has no unknown field to ask about. YouTube unless the user says Google.
+_PESQUISAR = re.compile(
+    r"(?:por favor,?\s+)?(?:(?:abra|abre|abrir)\s+(?:o\s+)?(?P<abre>youtube|google)\s+e\s+)?"
+    r"(?P<verbo>pesquisar?|pesquise|buscar?|busque|procurar?|procure)"
+    r"(?:\s+(?:no|em)\s+(?P<antes>youtube|google))?(?:\s+(?:por|sobre))?\s+(?P<q>.+?)"
+    r"(?:\s+(?:no|em)\s+(?P<depois>youtube|google))?(?:,?\s+por favor)?[.!?]*",
+    re.I,
+)
+# Not a plain web search: a second step, another place, or something on screen.
+_NAO_PESQUISA = re.compile(
+    r"[,;]|[.!?]\s|\b(?:e|depois|então)\s+(?:toc|toqu|cli[cq]|abr|envi|mand|compr|pag|apag|exclu|delet|entr|baix|salv|"
+    r"coloc|assist|escolh|fech|digit|escrev|ouv|d[êe]\b)"
+    r"|\b(?:tela|página|arquivo|pasta|computador|aqui|ness[ea]|nest[ea]|e-?mails?|gmail|whatsapp)\b"
+    r"|\b(?:no|na|em)\s+(?:netflix|spotify|amazon|mercado livre|instagram|facebook|tiktok|wikip[eé]dia)\b",
+    re.I,
+)
+_BUSCA = {
+    "youtube": "https://www.youtube.com/results?search_query=",
+    "google": "https://www.google.com/search?q=",
+}
+
+
+def _pesquisa(request: str) -> str | None:
+    """The results page for a whole-request search in Portuguese, or None."""
+    if not (m := _PESQUISAR.fullmatch(request)) or _NAO_PESQUISA.search(m["q"]):
+        return None
+    site = m["depois"] or m["antes"] or m["abre"]
+    # "procure o botão" may mean on screen: "procurar" needs the site named.
+    if not site and m["verbo"].lower().startswith("procur"):
+        return None
+    q = m["q"].strip(" \"'“”")
+    if not q or not q.isprintable():
+        return None
+    url = _BUSCA[(site or "youtube").lower()] + quote_plus(q)
+    return url if len(url) <= MAX_LINK_CHARS else None  # too long: the model handles it
+
+
 _SCROLL = re.compile(
     r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
@@ -208,13 +259,20 @@ def match(
     request = _POLITE.sub("", text.strip())
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
+    if (abrir := _ABRIR.fullmatch(request)) and (alvo := _ABRIR_NOMES.get(abrir[1].lower())):
+        # "Calculator" and "Firefox" are the Linux menu names.
+        if alvo.startswith("https://") or resolve_platform(platform) == "linux":
+            return Intent("open", text=alvo)
+    if resolve_platform(platform) == "linux" and (url := _pesquisa(request)):
+        return Intent("open", text=url)
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)
         if quoted is not None or not any(c.isspace() for c in rest):
             if link := instant_link(quoted or rest):
                 return Intent("open", text=link)
-    s = request.replace("’", "'").rstrip(" .!").strip()
+    sentence = request.replace("’", "'").strip()
+    s = sentence.rstrip(" .!").strip()
     if not s:
         return None
     low = s.lower()
@@ -314,9 +372,16 @@ def match(
         return Intent("press", keys=(shortcut, "=") if m.group(1) == "in" else (shortcut, "-"))
 
     if verb == "press" and rest:
+        # After a single "+", a "." is the key ("cmd+."), not the end of the sentence.
+        if s.endswith("+") and not s.endswith("++"):
+            rest += sentence[len(s) :].lstrip()[:1]
         chord = re.sub(r"^(the\s+)", "", rest, flags=re.I)
         chord = re.sub(r"\s(key|keys)$", "", chord, flags=re.I).strip()
         words = chord.replace("+", " ").split()
+        if chord.endswith("++"):
+            words.append("plus")  # "cmd++": the last "+" is the key
+        elif chord.endswith("+"):
+            return None  # half a chord: never press the modifier alone
         if not words or len(words) > 5:
             return None
         keys = parse_combo("+".join(words))

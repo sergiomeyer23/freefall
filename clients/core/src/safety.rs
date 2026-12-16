@@ -126,15 +126,15 @@ impl InputArbiter {
     }
 }
 
-/// What a client answers to `confirm.request`. `Deny` is the safe default
-/// for a client without UI; `Prompt` asks the person at the terminal (the
-/// session's confirmer) and still denies on timeout, EOF or no confirmer.
+/// What a client without UI answers to `confirm.request`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
-    Prompt,
+    /// Hold the question for the user ([`crate::Client::answer_confirm`]);
+    /// no answer is a no.
+    Ask,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?

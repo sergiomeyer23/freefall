@@ -101,3 +101,40 @@ def test_everyday_words_that_share_a_prefix_stay_safe(text):
 def test_word_forms_follow_the_levels(text):
     assert risk_level(text, levels=10) == 9.0
     assert risk_level(text, levels=3) == 2.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "apaga o arquivo teste.txt",
+        "exclui o arquivo teste.txt",
+        "deletar o arquivo",
+        "remova o arquivo",
+        "jogue o arquivo na lixeira",
+        "esvazie a lixeira",
+        "limpe a pasta Downloads",
+        "formate o pendrive",
+        "desinstale o programa",
+        "mande a mensagem",
+        "responda o email",
+        "encaminhe este email",
+        "poste a foto",
+        "finalize o pedido",
+        "feche o pedido no carrinho",
+        "faça um pix de 10 reais",
+        "transfere 10 reais",
+        "assine o plano",
+        "entre na minha conta",
+    ],
+)
+def test_brazilian_portuguese_requests_ask(text):
+    assert risk_level(text) == TOP
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["abra a calculadora", "abra o gerenciador de arquivos", "escreva bom dia", "clique no botão do menu",
+     "role a página para baixo", "pesquise o tempo em Porto Alegre", "abra meus documentos"],
+)
+def test_brazilian_portuguese_everyday_requests_stay_safe(text):
+    assert risk_level(text) == 0.0

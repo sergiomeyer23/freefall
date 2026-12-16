@@ -419,6 +419,10 @@ impl Input for RemoteInput {
         "portal-remote-desktop"
     }
 
+    fn open(&mut self, name: &str) -> Result<String, String> {
+        crate::launcher::open(name)
+    }
+
     fn post(
         &mut self,
         events: &[PlannedEvent],

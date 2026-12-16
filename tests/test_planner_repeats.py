@@ -4,6 +4,7 @@ import asyncio
 
 import pytest
 
+from freefall import instant
 from freefall.config import Config
 from freefall.providers.fake import FakeProvider
 from freefall.server.session import Session
@@ -106,3 +107,55 @@ def test_app_skips_just_the_repeated_line_and_finishes_the_check(rest):
             await s.close()
 
     asyncio.run(run())
+
+
+def test_dry_run_stops_when_the_plan_starts_over():
+    plan = 'press win\ntype "firefox"\npress return\n'
+    brain, provider, _, _ = _live([plan, plan, plan], max_turns=6)
+    brain.cfg.dry_run = True
+    result = asyncio.run(brain.run("open the browser"))
+    assert result.status == "done" and len(provider.calls) == 2
+    assert sum("repeated" in c or "skipped" in c for c in brain.confirmed) == 2  # only `press win` ran twice
+
+
+def test_search_in_portuguese_opens_the_results_page():
+    youtube = "https://www.youtube.com/results?search_query="
+    google = "https://www.google.com/search?q="
+    for text, url in (
+        ("pesquisar Zé Pagodinho.", youtube + "Z%C3%A9+Pagodinho"),
+        ("Pesquise por samba no YouTube, por favor.", youtube + "samba"),
+        ("pesquisar no Google receita de bolo", google + "receita+de+bolo"),
+        ("abrir o YouTube e pesquisar Zezé Di Camargo e Luciano", youtube + "Zez%C3%A9+Di+Camargo+e+Luciano"),
+        ("procure gatos no youtube", youtube + "gatos"),
+    ):
+        assert instant.match(text, platform="linux") == instant.Intent("open", text=url), text
+    for text in (
+        "pesquisar samba e tocar o primeiro",
+        "pesquisar samba, depois enviar para Ana",
+        "procure o botão de enviar",
+        "pesquisar o e-mail do banco",
+        "pesquisar filmes na Netflix",
+        "pesquisar isso na tela",
+    ):
+        assert instant.match(text, platform="linux") is None, text
+
+
+def test_open_in_portuguese_runs_without_the_model():
+    for text, target in (
+        ("abra o youtube", "https://youtube.com"),
+        ("Abre o YouTube, por favor.", "https://youtube.com"),
+        ("abra a calculadora", "Calculator"),
+    ):
+        assert instant.match(text, platform="linux") == instant.Intent("open", text=target), text
+    for text in ("abra o youtube e veja gatos", "abra o arquivo", "feche o youtube"):
+        assert instant.match(text, platform="linux") is None, text
+
+
+def test_the_same_thing_is_opened_only_once():
+    plan = 'open "https://youtube.com"\n'
+    again = 'open "https://www.youtube.com/"\n'
+    brain, provider, _, _ = _live([plan, again, plan, plan], max_turns=6)
+    brain.cfg.dry_run = True
+    result = asyncio.run(brain.run("open youtube and nothing else"))
+    assert result.status == "done" and len(provider.calls) == 3
+    assert sum("skipped" in c for c in brain.confirmed) == 2

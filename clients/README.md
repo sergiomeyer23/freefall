@@ -56,6 +56,14 @@ Portal calls time out (10 s for a call, 120 s for a dialog answer).
 
 `--private NAME` matches /proc comm, the executable name, X11 WM_CLASS or the
 AT-SPI application name; two running instances are refused (use `pid:N`).
+`freefall-linux --ipc` keeps one session open for a window app: one JSON object
+per line on stdin (`task`, `stop`, `confirm`, `set_mode`, `ping`, `quit`) and on
+stdout (`ready`, `state`, `command`, `say`, `confirm_request`,
+`confirm_closed`, `done`, `error`); logs go to stderr. The window sends `ping`
+about once a second: 5 s of silence during a task, or a closed stdin, stops
+everything. A confirmation with no answer is a no. `set_mode drive` works only
+with the `FREEFALL_OWNER_TOKEN` of the brain the window started.
+
 The client sends `platform: "linux"` in session.create (the core derives it
 from the client name).
 

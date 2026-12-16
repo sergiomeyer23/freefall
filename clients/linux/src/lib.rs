@@ -21,12 +21,7 @@
 //! `platform: "linux"` in session.create comes from the client name (core
 //! `platform_of`). User input reaches the session through the core runner's
 //! `RunHooks.user_events`; acting modes are refused without a working stop
-//! monitor. Drive mode additionally needs `--drive-consent` and the word
-//! `drive` typed at the terminal after the disclosure (core runner), and
-//! runs on X11 only for now: the Wayland RemoteDesktop input does not track
-//! held keys/buttons for release on stop. `--voice` adds push-to-talk
-//! through a system recorder ([`voice`]): Enter, speak, Enter, and the
-//! brain transcribes; consent and confirmations are unchanged.
+//! monitor.
 //!
 //! Everything OS-specific is behind `cfg(target_os = "linux")`; the rules
 //! (pixels, ownership, paint tracking, the AT-SPI walk, key maps, event
@@ -37,12 +32,12 @@ pub mod ax;
 pub mod display;
 pub mod input;
 pub mod keysyms;
+pub mod launcher;
 pub mod monitor;
 pub mod pixels;
 pub mod portal;
 pub mod proc;
 pub mod target;
-pub mod voice;
 pub mod windows;
 
 #[cfg(target_os = "linux")]
@@ -54,16 +49,24 @@ pub mod pw;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
+use std::time::Duration;
+
 use freefall_client_core::backend::Backends;
 use freefall_client_core::fakes;
+use freefall_client_core::ipc;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use freefall_client_core::safety::ConfirmPolicy;
 use freefall_client_core::session::UserMonitor;
+use freefall_client_core::transport::WsTransport;
+use freefall_client_core::{Client, ClientConfig};
 
 use crate::monitor::ChannelMonitor;
 
 pub const CLIENT_NAME: &str = "freefall-linux/0.1";
+/// The same variable the brain reads its owner token from.
+const OWNER_TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
 
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
@@ -71,15 +74,8 @@ pub fn disclosure(a: &Args) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
-    let voice = if a.voice {
-        " Push to talk records your microphone only between the two Enters; \
-         the recording goes to the brain's configured speech-to-text provider \
-         for transcription (with whisper-local it never leaves this machine)."
-    } else {
-        ""
-    };
     format!(
-        "Freefall is sharing {what} with the brain at {} until this run ends.{voice} \
+        "Freefall is sharing {what} with the brain at {} until this run ends. \
          Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
         a.brain
     )
@@ -109,22 +105,10 @@ pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<Ch
 pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     let real = real_backends(a.mode, a.private.as_deref())?;
     let monitor = require_monitor(a.mode, real.monitor)?;
-    let voice_tool = a.voice_tool.clone();
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
-        // Enables the terminal consent flow for drive mode and the y/n
-        // confirmation prompt for acting modes (core runner).
-        disclosure: Some(disclosure(a)),
-        // Push to talk through a system recorder (pw-record, parecord or
-        // arecord); only wired when --voice asked for it.
-        voice: if a.voice {
-            Some(Box::new(move || voice::push_to_talk(voice_tool.clone()))
-                as freefall_client_core::runner::VoiceRecorder)
-        } else {
-            None
-        },
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -146,18 +130,56 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    if a.ipc {
+        return run_ipc(a);
+    }
     let print = |line: String| println!("{line}");
     let result = if a.fake {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
-        // Drive mode shows the disclosure inside the consent prompt instead.
-        if a.mode != Mode::Drive {
-            eprintln!("{}", disclosure(&a));
-        }
+        eprintln!("{}", disclosure(&a));
         run_real(&a, print)
     };
     runner::exit_code(result)
+}
+
+/// `--ipc`: serve a window app over stdin/stdout until it closes. Each mode
+/// gets its own session and backends, so a dry-run one cannot post input.
+fn run_ipc(a: Args) -> i32 {
+    // Set by the window that started the brain; only then is Drive possible.
+    let token = std::env::var(OWNER_TOKEN_ENV).ok().filter(|t| t.len() >= 32);
+    if !a.fake {
+        eprintln!("{}", disclosure(&a));
+    }
+    let connect = Box::new(move |mode: Mode| {
+        if mode == Mode::Drive && token.is_none() {
+            return Err("drive needs a brain started by this window".into());
+        }
+        let (backends, target, events) = if a.fake {
+            let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
+            (backends, FAKE_TARGET, RunHooks::fake().user_events)
+        } else {
+            let real = real_backends(mode, a.private.as_deref())?;
+            let monitor = require_monitor(mode, real.monitor)?;
+            (real.backends, real.target.unwrap_or(FAKE_TARGET), user_monitor(monitor))
+        };
+        let mut cfg = ClientConfig::new(CLIENT_NAME);
+        cfg.mode = mode;
+        cfg.confirm = ConfirmPolicy::Ask;
+        cfg.confirmations = Some(true);
+        if mode == Mode::Drive {
+            cfg.drive_consent = true;
+            cfg.owner_token = token.clone();
+        }
+        runner::bind_private(&mut cfg, &a, &backends, target)?;
+        let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+        let mut client = Client::new(cfg, t, backends);
+        client.set_user_monitor(events);
+        let created = client.start(Duration::from_secs(5))?;
+        Ok((client, created))
+    });
+    ipc::serve(connect, std::io::BufReader::new(std::io::stdin()), std::io::stdout())
 }
 
 /// The Linux backends for this session.
@@ -243,16 +265,6 @@ mod linux {
                 })
             }
             DisplayServer::Wayland => {
-                // Drive stays refused on Wayland in this fork: RemoteInput
-                // does not track held keys/buttons, so a stop could leave
-                // them down (the X11 backend does, like Windows). Use an
-                // X11 session for drive mode.
-                if mode == Mode::Drive {
-                    return Err(
-                        "drive mode on Wayland is not enabled yet (held keys/buttons are not tracked for release on stop); log into an X11 session for drive mode"
-                            .into(),
-                    );
-                }
                 let target = match (private, atspi.as_mut()) {
                     (Some(name), Some(a)) => Some(target::resolve(name, &target::merge(atspi_candidates(a, &probe)))?),
                     _ => None,
@@ -323,10 +335,6 @@ mod tests {
         assert!(disclosure(&full).contains("full screen") && disclosure(&full).contains("Esc twice"));
         let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of gedit"));
-        assert!(!disclosure(&full).contains("microphone"), "no voice, no mic notice");
-        let voice = runner::parse_args(&["--voice".to_string()]).unwrap();
-        assert!(disclosure(&voice).contains("microphone"));
-        assert!(disclosure(&voice).contains("whisper-local"));
         assert_eq!(platform_of(CLIENT_NAME), Some("linux"));
         assert!(require_monitor(Mode::DryRun, None).is_ok());
         assert!(require_monitor(Mode::Guide, None).is_ok());
@@ -350,8 +358,6 @@ mod tests {
     fn a_dry_run_without_a_stop_monitor_keeps_running() {
         use freefall_client_core::safety::Decision;
         use freefall_client_core::transport::{Transport, mem_pair};
-        use freefall_client_core::{Client, ClientConfig};
-        use std::time::Duration;
 
         // Wayland without GlobalShortcuts, or a cancelled bind dialog: no monitor.
         for mode in [Mode::DryRun, Mode::Guide] {
