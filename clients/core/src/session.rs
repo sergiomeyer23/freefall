@@ -28,6 +28,12 @@ pub struct ClientConfig {
     pub scope: CaptureScope,
     pub drive_consent: bool,
     pub confirm: ConfirmPolicy,
+    /// `confirmations` in session.create; true asks the brain to confirm even
+    /// when its own config does not (any client may ask that).
+    pub confirmations: Option<bool>,
+    /// The token of the app that started the brain (#958): only its sessions
+    /// get Drive mode. Never logged.
+    pub owner_token: Option<String>,
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
@@ -41,15 +47,31 @@ impl ClientConfig {
             scope: CaptureScope::FullScreen { display: 1 },
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
+            confirmations: None,
+            owner_token: None,
             platform: platform_of(client_name).map(str::to_string),
         }
     }
 }
 
+/// A confirmation waiting for the user ([`ConfirmPolicy::Ask`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingConfirm {
+    pub id: String,
+    pub summary: String,
+    /// No answer by then is a no.
+    pub deadline: Instant,
+}
+
+/// The client says no this long before the brain's own countdown ends.
+const CONFIRM_MARGIN_S: f64 = 5.0;
+
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
 
-const KEEP_FRAMES: usize = 16;
+/// A command names the frame it was planned on, and a slow model answers long
+/// after it: one frame a second must outlast the brain's 120 s task limit.
+const KEEP_FRAMES: usize = 150;
 const KEEP_TABLES: usize = 8;
 
 pub struct Client<T: Transport> {
@@ -73,6 +95,10 @@ pub struct Client<T: Transport> {
     /// Results not sent yet.
     finished: Vec<CommandResult>,
     stopped: bool,
+    /// The brain ended its task since the last stop, so no command of it is
+    /// still on the way and [`Client::rearm`] is safe.
+    stop_seen: bool,
+    pending_confirm: Option<PendingConfirm>,
     /// The OS user-input monitor (low-level hooks on Windows), polled between
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
@@ -105,6 +131,8 @@ impl<T: Transport> Client<T> {
             wake: None,
             finished: Vec::new(),
             stopped: false,
+            stop_seen: false,
+            pending_confirm: None,
             monitor: None,
             log: Vec::new(),
             said: Vec::new(),
@@ -167,6 +195,8 @@ impl<T: Transport> Client<T> {
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             platform: self.cfg.platform.clone(),
+            confirmations: self.cfg.confirmations,
+            owner_token: self.cfg.owner_token.clone(),
         };
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
@@ -310,6 +340,8 @@ impl<T: Transport> Client<T> {
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
+                    self.pending_confirm = None;
+                    self.stop_seen = self.stopped;
                 }
                 self.labels.push(l.label.clone());
             }
@@ -318,6 +350,15 @@ impl<T: Transport> Client<T> {
             BrainEvent::Commands(c) => {
                 self.queue.extend(c.cmds.iter().cloned());
                 self.run_queue()?;
+            }
+            BrainEvent::ConfirmRequest(r) if self.cfg.confirm == ConfirmPolicy::Ask && !self.stopped => {
+                self.deny_pending()?;
+                let wait = (r.countdown_s - CONFIRM_MARGIN_S).max(r.countdown_s / 2.0);
+                self.pending_confirm = Some(PendingConfirm {
+                    id: r.confirm_id.clone(),
+                    summary: r.summary.clone(),
+                    deadline: Instant::now() + Duration::try_from_secs_f64(wait).unwrap_or_default(),
+                });
             }
             BrainEvent::ConfirmRequest(r) => {
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
@@ -420,6 +461,11 @@ impl<T: Transport> Client<T> {
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
             return Ok(json!({ "via": "noop" }));
+        }
+        // While a confirmation is open the agent touches nothing, so it can
+        // never answer its own question. Letting go of keys stays allowed.
+        if self.pending_confirm.is_some() && !matches!(&line, Line::Release { .. }) {
+            return Err("bad_command: waiting for the user's confirmation".into());
         }
         let target = self.binding();
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
@@ -610,14 +656,25 @@ impl<T: Transport> Client<T> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
         let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
-        let scope = match d {
-            Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
-            Decision::KillAll => {
-                self.stopped = true;
-                NackScope::Escape
-            }
-        };
+        match d {
+            Decision::Ignore => {}
+            Decision::Interrupt => self.halt(NackScope::UserInput)?,
+            Decision::KillAll => self.halt(NackScope::Escape)?,
+        }
+        Ok(d)
+    }
+
+    /// The user's stop button: the same as Esc twice.
+    pub fn stop_all(&mut self) -> Result<(), String> {
+        self.halt(NackScope::Escape)
+    }
+
+    fn halt(&mut self, scope: NackScope) -> Result<(), String> {
+        if scope == NackScope::Escape {
+            self.stopped = true;
+            self.stop_seen = false;
+        }
+        self.deny_pending()?;
         let released = self.release_input();
         self.wake = None;
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
@@ -635,8 +692,63 @@ impl<T: Transport> Client<T> {
             released,
         };
         self.send(ev::INPUT_NACK, &nack)?;
-        self.send_results()?;
-        Ok(d)
+        self.send_results()
+    }
+
+    /// After a stop: has the brain ended what it was doing?
+    pub fn stop_seen(&self) -> bool {
+        self.stop_seen
+    }
+
+    /// Accept commands again, only for a new request from the user. Refused
+    /// until the brain has ended the stopped task ([`Client::stop_seen`]).
+    pub fn rearm(&mut self) -> bool {
+        if self.stopped && self.stop_seen {
+            self.stopped = false;
+            self.arbiter = InputArbiter::new();
+        }
+        !self.stopped
+    }
+
+    pub fn pending_confirm(&self) -> Option<&PendingConfirm> {
+        self.pending_confirm.as_ref()
+    }
+
+    /// The user's answer to the open confirmation. False when there is no such
+    /// question any more (answered, expired or stopped): nothing is sent.
+    pub fn answer_confirm(&mut self, id: &str, approved: bool) -> Result<bool, String> {
+        // What the user did to answer (the click) is not a takeover: read it
+        // now, while the agent has nothing to do.
+        self.poll_user()?;
+        let open = self
+            .pending_confirm
+            .as_ref()
+            .is_some_and(|p| p.id == id && Instant::now() < p.deadline);
+        if !open || self.stopped {
+            return Ok(false);
+        }
+        self.pending_confirm = None;
+        self.reply_confirm(id.to_string(), approved)?;
+        Ok(true)
+    }
+
+    /// Say no to a confirmation the user did not answer in time.
+    pub fn expire_confirm(&mut self) -> Result<(), String> {
+        match &self.pending_confirm {
+            Some(p) if Instant::now() >= p.deadline => self.deny_pending(),
+            _ => Ok(()),
+        }
+    }
+
+    fn deny_pending(&mut self) -> Result<(), String> {
+        match self.pending_confirm.take() {
+            Some(p) => self.reply_confirm(p.id, false),
+            None => Ok(()),
+        }
+    }
+
+    fn reply_confirm(&mut self, confirm_id: String, approved: bool) -> Result<(), String> {
+        self.send(ev::CONFIRM_REPLY, &ConfirmReply { confirm_id, approved })
     }
 
     /// `client.state` with the pointer and held keys. `frontmost` is the

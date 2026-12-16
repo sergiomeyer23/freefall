@@ -48,16 +48,24 @@ pub mod pw;
 #[cfg(target_os = "linux")]
 pub mod x11;
 
+use std::time::Duration;
+
 use freefall_client_core::backend::Backends;
 use freefall_client_core::fakes;
+use freefall_client_core::ipc;
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
+use freefall_client_core::safety::ConfirmPolicy;
 use freefall_client_core::session::UserMonitor;
+use freefall_client_core::transport::WsTransport;
+use freefall_client_core::{Client, ClientConfig};
 
 use crate::monitor::ChannelMonitor;
 
 pub const CLIENT_NAME: &str = "freefall-linux/0.1";
+/// The same variable the brain reads its owner token from.
+const OWNER_TOKEN_ENV: &str = "FREEFALL_OWNER_TOKEN";
 
 /// Shown before the first frame: what is shared, with whom, and how to stop.
 pub fn disclosure(a: &Args) -> String {
@@ -121,6 +129,9 @@ pub fn main() -> i32 {
             return 2;
         }
     };
+    if a.ipc {
+        return run_ipc(a);
+    }
     let print = |line: String| println!("{line}");
     let result = if a.fake {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
@@ -130,6 +141,44 @@ pub fn main() -> i32 {
         run_real(&a, print)
     };
     runner::exit_code(result)
+}
+
+/// `--ipc`: serve a window app over stdin/stdout until it closes. Each mode
+/// gets its own session and backends, so a dry-run one cannot post input.
+fn run_ipc(a: Args) -> i32 {
+    // Set by the window that started the brain; only then is Drive possible.
+    let token = std::env::var(OWNER_TOKEN_ENV).ok().filter(|t| t.len() >= 32);
+    if !a.fake {
+        eprintln!("{}", disclosure(&a));
+    }
+    let connect = Box::new(move |mode: Mode| {
+        if mode == Mode::Drive && token.is_none() {
+            return Err("drive needs a brain started by this window".into());
+        }
+        let (backends, target, events) = if a.fake {
+            let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
+            (backends, FAKE_TARGET, RunHooks::fake().user_events)
+        } else {
+            let real = real_backends(mode, a.private.as_deref())?;
+            let monitor = require_monitor(mode, real.monitor)?;
+            (real.backends, real.target.unwrap_or(FAKE_TARGET), user_monitor(monitor))
+        };
+        let mut cfg = ClientConfig::new(CLIENT_NAME);
+        cfg.mode = mode;
+        cfg.confirm = ConfirmPolicy::Ask;
+        cfg.confirmations = Some(true);
+        if mode == Mode::Drive {
+            cfg.drive_consent = true;
+            cfg.owner_token = token.clone();
+        }
+        runner::bind_private(&mut cfg, &a, &backends, target)?;
+        let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
+        let mut client = Client::new(cfg, t, backends);
+        client.set_user_monitor(events);
+        let created = client.start(Duration::from_secs(5))?;
+        Ok((client, created))
+    });
+    ipc::serve(connect, std::io::BufReader::new(std::io::stdin()), std::io::stdout())
 }
 
 /// The Linux backends for this session.
@@ -308,8 +357,6 @@ mod tests {
     fn a_dry_run_without_a_stop_monitor_keeps_running() {
         use freefall_client_core::safety::Decision;
         use freefall_client_core::transport::{Transport, mem_pair};
-        use freefall_client_core::{Client, ClientConfig};
-        use std::time::Duration;
 
         // Wayland without GlobalShortcuts, or a cancelled bind dialog: no monitor.
         for mode in [Mode::DryRun, Mode::Guide] {

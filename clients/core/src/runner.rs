@@ -27,6 +27,8 @@ pub struct Args {
     pub private: Option<String>,
     pub fake: bool,
     pub seconds: u64,
+    /// One long session for a window app ([`crate::ipc`]).
+    pub ipc: bool,
 }
 
 pub fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -37,6 +39,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         private: None,
         fake: false,
         seconds: 30,
+        ipc: false,
     };
     let mut it = args.iter();
     while let Some(flag) = it.next() {
@@ -48,6 +51,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--ipc" => a.ipc = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -63,14 +67,17 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     if a.mode == Mode::Drive {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
+    // The window starts in dry-run and switches with `set_mode`.
+    if a.ipc && (a.text.is_some() || a.mode != Mode::DryRun) {
+        return Err("--ipc takes no --text and no --mode".into());
+    }
     if a.text.as_ref().is_some_and(|text| text.trim().is_empty()) {
         return Err("--text needs a non-empty request".into());
     }
     Ok(a)
 }
 
-pub const USAGE: &str =
-    "usage: --fake [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
+pub const USAGE: &str = "usage: --fake [--brain URL] [--text TEXT | --ipc] [--mode dry-run|background|guide] [--private NAME] [--seconds N]";
 
 /// The fake app instance `--private` binds to in fake runs.
 pub const FAKE_TARGET: TargetBinding = TargetBinding {
@@ -101,6 +108,10 @@ pub fn main(client_name: &str, real: fn() -> Result<Backends, String>) -> i32 {
             return 2;
         }
     };
+    if a.ipc {
+        eprintln!("--ipc is in freefall-linux only");
+        return 2;
+    }
     let backends = if a.fake {
         fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0
     } else {
@@ -167,24 +178,7 @@ pub fn run_with_output(
     }
     let mut cfg = ClientConfig::new(client_name);
     cfg.mode = a.mode;
-    if let Some(name) = &a.private {
-        // Select once. Capture still checks the bound instance on every frame.
-        let display = if cfg.platform.as_deref() == Some("windows") {
-            match backends.capture.displays().as_slice() {
-                [] => return Err("no display".into()),
-                [only] => only.id,
-                displays => private_display(hooks.target, displays, &backends.capture.windows())
-                    .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
-            }
-        } else {
-            1
-        };
-        cfg.scope = CaptureScope::Private {
-            display,
-            binding: hooks.target,
-            name: name.clone(),
-        };
-    }
+    bind_private(&mut cfg, a, &backends, hooks.target)?;
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
     c.set_user_monitor(hooks.user_events);
@@ -220,6 +214,34 @@ pub fn run_with_output(
         output(format!("released: {}", released.join(", ")));
     }
     outcome
+}
+
+/// `--private NAME`: capture and act only on that app.
+pub fn bind_private(
+    cfg: &mut ClientConfig,
+    a: &Args,
+    backends: &Backends,
+    target: TargetBinding,
+) -> Result<(), String> {
+    if let Some(name) = &a.private {
+        // Select once. Capture still checks the bound instance on every frame.
+        let display = if cfg.platform.as_deref() == Some("windows") {
+            match backends.capture.displays().as_slice() {
+                [] => return Err("no display".into()),
+                [only] => only.id,
+                displays => private_display(target, displays, &backends.capture.windows())
+                    .ok_or_else(|| format!("no visible window of {name:?} on any display"))?,
+            }
+        } else {
+            1
+        };
+        cfg.scope = CaptureScope::Private {
+            display,
+            binding: target,
+            name: name.clone(),
+        };
+    }
+    Ok(())
 }
 
 /// Answer the brain until the task ends. `Ok` when it is done or the user
