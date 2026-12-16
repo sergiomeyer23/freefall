@@ -677,6 +677,10 @@ impl Input for XTestInput {
         "xtest"
     }
 
+    fn open(&mut self, name: &str) -> Result<String, String> {
+        crate::launcher::open(name)
+    }
+
     fn post(
         &mut self,
         events: &[PlannedEvent],

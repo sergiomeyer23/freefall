@@ -442,8 +442,21 @@ class Janela(Gtk.ApplicationWindow):
             self._acertar_tamanho()
 
     def responder(self, permitir):
-        if self.confirmacao:
-            self.servicos.enviar("confirm", id=self.confirmacao[0], approved=permitir)
+        if not self.confirmacao:
+            return
+        pedido = self.confirmacao[0]
+
+        def enviar():
+            self.servicos.enviar("confirm", id=pedido, approved=permitir)
+            return False
+
+        # O clique em Permitir trouxe o foco para cá. A tecla aprovada tem que
+        # cair no programa onde o agente estava, não nesta janela.
+        if permitir and self.ultimo_app is not None:
+            self.ultimo_app.activate(Gtk.get_current_event_time() or int(GLib.get_monotonic_time() / 1000) & 0xFFFFFFFF)
+            GLib.timeout_add(300, enviar)
+        else:
+            enviar()
 
     def marcar_modo(self, modo):
         with self.real.handler_block(self.sinal_modo):

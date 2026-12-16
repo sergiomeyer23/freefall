@@ -53,6 +53,11 @@ pub trait Accessibility {
 pub trait Input {
     /// `input_backend` in session.create.
     fn name(&self) -> &'static str;
+    /// Start a web site or an app without the keyboard or pointer (drive mode
+    /// only). Returns what was opened.
+    fn open(&mut self, _name: &str) -> Result<String, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
     /// Post events. Background mode delivers to `target` only (no pointer
     /// takeover); drive mode posts system input. Returns `observed.via`.
     fn post(
