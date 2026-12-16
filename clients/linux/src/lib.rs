@@ -21,7 +21,12 @@
 //! `platform: "linux"` in session.create comes from the client name (core
 //! `platform_of`). User input reaches the session through the core runner's
 //! `RunHooks.user_events`; acting modes are refused without a working stop
-//! monitor.
+//! monitor. Drive mode additionally needs `--drive-consent` and the word
+//! `drive` typed at the terminal after the disclosure (core runner), and
+//! runs on X11 only for now: the Wayland RemoteDesktop input does not track
+//! held keys/buttons for release on stop. `--voice` adds push-to-talk
+//! through a system recorder ([`voice`]): Enter, speak, Enter, and the
+//! brain transcribes; consent and confirmations are unchanged.
 //!
 //! Everything OS-specific is behind `cfg(target_os = "linux")`; the rules
 //! (pixels, ownership, paint tracking, the AT-SPI walk, key maps, event
@@ -37,6 +42,7 @@ pub mod pixels;
 pub mod portal;
 pub mod proc;
 pub mod target;
+pub mod voice;
 pub mod windows;
 
 #[cfg(target_os = "linux")]
@@ -65,8 +71,15 @@ pub fn disclosure(a: &Args) -> String {
         Some(name) => format!("only the windows of {name} (Private mode)"),
         None => "your full screen (display 1)".into(),
     };
+    let voice = if a.voice {
+        " Push to talk records your microphone only between the two Enters; \
+         the recording goes to the brain's configured speech-to-text provider \
+         for transcription (with whisper-local it never leaves this machine)."
+    } else {
+        ""
+    };
     format!(
-        "Freefall is sharing {what} with the brain at {} until this run ends. \
+        "Freefall is sharing {what} with the brain at {} until this run ends.{voice} \
          Press Esc twice to stop everything (on Wayland: the stop shortcut you confirm).",
         a.brain
     )
@@ -96,10 +109,22 @@ pub fn require_monitor(mode: Mode, monitor: Option<ChannelMonitor>) -> Result<Ch
 pub fn run_real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     let real = real_backends(a.mode, a.private.as_deref())?;
     let monitor = require_monitor(a.mode, real.monitor)?;
+    let voice_tool = a.voice_tool.clone();
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: real.target.unwrap_or(FAKE_TARGET),
         user_events: user_monitor(monitor),
+        // Enables the terminal consent flow for drive mode and the y/n
+        // confirmation prompt for acting modes (core runner).
+        disclosure: Some(disclosure(a)),
+        // Push to talk through a system recorder (pw-record, parecord or
+        // arecord); only wired when --voice asked for it.
+        voice: if a.voice {
+            Some(Box::new(move || voice::push_to_talk(voice_tool.clone()))
+                as freefall_client_core::runner::VoiceRecorder)
+        } else {
+            None
+        },
     };
     runner::run_with_output(CLIENT_NAME, a, real.backends, hooks, output)
 }
@@ -126,7 +151,10 @@ pub fn main() -> i32 {
         let backends = fakes::backends(a.private.as_ref().map(|_| FAKE_TARGET)).0;
         runner::run_with_output(CLIENT_NAME, &a, backends, RunHooks::fake(), print)
     } else {
-        eprintln!("{}", disclosure(&a));
+        // Drive mode shows the disclosure inside the consent prompt instead.
+        if a.mode != Mode::Drive {
+            eprintln!("{}", disclosure(&a));
+        }
         run_real(&a, print)
     };
     runner::exit_code(result)
@@ -215,6 +243,16 @@ mod linux {
                 })
             }
             DisplayServer::Wayland => {
+                // Drive stays refused on Wayland in this fork: RemoteInput
+                // does not track held keys/buttons, so a stop could leave
+                // them down (the X11 backend does, like Windows). Use an
+                // X11 session for drive mode.
+                if mode == Mode::Drive {
+                    return Err(
+                        "drive mode on Wayland is not enabled yet (held keys/buttons are not tracked for release on stop); log into an X11 session for drive mode"
+                            .into(),
+                    );
+                }
                 let target = match (private, atspi.as_mut()) {
                     (Some(name), Some(a)) => Some(target::resolve(name, &target::merge(atspi_candidates(a, &probe)))?),
                     _ => None,
@@ -285,6 +323,10 @@ mod tests {
         assert!(disclosure(&full).contains("full screen") && disclosure(&full).contains("Esc twice"));
         let private = runner::parse_args(&["--private".to_string(), "gedit".to_string()]).unwrap();
         assert!(disclosure(&private).contains("only the windows of gedit"));
+        assert!(!disclosure(&full).contains("microphone"), "no voice, no mic notice");
+        let voice = runner::parse_args(&["--voice".to_string()]).unwrap();
+        assert!(disclosure(&voice).contains("microphone"));
+        assert!(disclosure(&voice).contains("whisper-local"));
         assert_eq!(platform_of(CLIENT_NAME), Some("linux"));
         assert!(require_monitor(Mode::DryRun, None).is_ok());
         assert!(require_monitor(Mode::Guide, None).is_ok());

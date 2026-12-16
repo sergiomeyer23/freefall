@@ -76,13 +76,18 @@ pub fn main() -> i32 {
 fn real(a: &Args, output: impl FnMut(String)) -> Result<(), String> {
     win::init()?;
     let target = a.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends(target, a.mode == freefall_client_core::protocol::Mode::Background)?;
+    let backends = win::backends(target)?;
     let monitor = win::monitor::Monitor::start()?;
     let hooks = RunHooks {
         // Unused without --private (full screen binds nothing).
         target: target.unwrap_or(FAKE_TARGET),
         // The session owns the monitor; the hooks come off when it ends.
         user_events: Box::new(move || monitor.drain()),
+        // No disclosure: drive stays refused and confirmations denied until
+        // the #55 drive fixes have run on a real Windows desktop.
+        disclosure: None,
+        // No microphone recorder yet: --voice is refused.
+        voice: None,
     };
     runner::run_with_output(CLIENT_NAME, a, backends, hooks, output)
 }
@@ -92,6 +97,8 @@ fn real(_: &Args, _: impl FnMut(String)) -> Result<(), String> {
     let _ = RunHooks {
         target: FAKE_TARGET,
         user_events: Box::new(Vec::new),
+        disclosure: None,
+        voice: None,
     };
     Err("the real Windows backends run on Windows only; use --fake here".into())
 }

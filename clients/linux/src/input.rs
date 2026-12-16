@@ -8,7 +8,7 @@
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::lines::Button;
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
 
@@ -76,6 +76,19 @@ pub fn ops(events: &[PlannedEvent]) -> Result<Vec<Op>, String> {
         }
     }
     Ok(out)
+}
+
+/// The modifier keysyms of the keys the agent itself holds (`hold ctrl`):
+/// the drive backend leaves them out of its "user holds a modifier" check,
+/// like Windows leaves out `held_vks`. A modifier the user also holds
+/// physically at the same time is indistinguishable and slips through;
+/// Esc twice and takeover still stop everything.
+pub fn agent_held_modifiers(held: &Held) -> Vec<u32> {
+    held.keys()
+        .iter()
+        .filter_map(|k| keysyms::keysym(k).ok())
+        .filter(|sym| keysyms::MODIFIERS.contains(sym))
+        .collect()
 }
 
 pub const BACKGROUND_REFUSAL: &str = "bad_command: background mode on Linux acts on elements only (press #N, type #N, focus #N); pointer and keys need drive mode";
@@ -150,6 +163,21 @@ mod tests {
         );
         assert!(ops(&[PlannedEvent::KeyDown { key: "hyper".into() }]).is_err());
         assert!(ops(&[PlannedEvent::Unicode { text: "\u{7}".into() }]).is_err());
+    }
+
+    #[test]
+    fn agent_held_modifiers_are_the_held_modifier_keysyms() {
+        let mut held = Held::default();
+        for key in ["ctrl", "shift", "a", "mouse_left"] {
+            held.apply(&PlannedEvent::KeyDown { key: key.into() });
+        }
+        let syms = agent_held_modifiers(&held);
+        assert_eq!(syms.len(), 2);
+        assert!(syms.contains(&keysyms::keysym("ctrl").unwrap()));
+        assert!(syms.contains(&keysyms::keysym("shift").unwrap()));
+        held.apply(&PlannedEvent::KeyUp { key: "ctrl".into() });
+        assert_eq!(agent_held_modifiers(&held), [keysyms::keysym("shift").unwrap()]);
+        assert!(agent_held_modifiers(&Held::default()).is_empty());
     }
 
     #[test]

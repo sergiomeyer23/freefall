@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
-use freefall_client_core::plan::PlannedEvent;
+use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::{CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
 use freefall_client_core::protocol::{DisplayInfo, Mode};
 use x11rb::connection::{Connection, RequestConnection};
@@ -585,9 +585,12 @@ impl Capture for X11Capture {
 // ------------------------------------------------------------------ drive-mode input
 
 /// XTest input for drive mode only: it moves the user's pointer and goes to
-/// the focused window. Refuses while the user holds a modifier.
+/// the focused window. Refuses while the user holds a modifier (keys the
+/// agent itself holds aside). What the agent holds is tracked in `held` and
+/// let go on Esc twice, takeover, a failed post and exit, like Windows.
 pub struct XTestInput {
     x: X11,
+    held: Held,
 }
 
 impl XTestInput {
@@ -596,12 +599,19 @@ impl XTestInput {
             .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)
             .map_err(e)?
             .ok_or("the X server lacks XTest")?;
-        Ok(XTestInput { x })
+        Ok(XTestInput {
+            x,
+            held: Held::default(),
+        })
     }
 
     fn user_holds_modifier(&self) -> Result<bool, String> {
+        let agent = input::agent_held_modifiers(&self.held);
         let keys = self.x.conn.query_keymap().map_err(e)?.reply().map_err(e)?.keys;
         for sym in keysyms::MODIFIERS {
+            if agent.contains(&sym) {
+                continue; // down because the agent holds it, not the user
+            }
             for (code, _) in self.x.keycodes_for(sym)? {
                 if keys[(code / 8) as usize] & (1 << (code % 8)) != 0 {
                     return Ok(true);
@@ -609,6 +619,67 @@ impl XTestInput {
             }
         }
         Ok(false)
+    }
+
+    /// One input operation, as planned by `input::ops`.
+    fn exec(&self, op: &Op) -> Result<(), String> {
+        match op {
+            Op::Motion { x, y } => self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16),
+            Op::Button { button, press } => {
+                let kind = if *press {
+                    xproto::BUTTON_PRESS_EVENT
+                } else {
+                    xproto::BUTTON_RELEASE_EVENT
+                };
+                self.fake(kind, keysyms::x_button(*button), 0, 0)
+            }
+            Op::Scroll { x_button, count } => {
+                for _ in 0..*count {
+                    self.fake(xproto::BUTTON_PRESS_EVENT, *x_button, 0, 0)?;
+                    self.fake(xproto::BUTTON_RELEASE_EVENT, *x_button, 0, 0)?;
+                }
+                Ok(())
+            }
+            Op::Key { keysym, press } => self.key(*keysym, *press),
+            Op::Sleep { ms } => {
+                self.x.conn.flush().map_err(e)?;
+                std::thread::sleep(std::time::Duration::from_millis(*ms));
+                Ok(())
+            }
+        }
+    }
+
+    /// Post release/let-go events and forget what was held, either way:
+    /// retrying a blocked release would only repeat it. Never gated by the
+    /// modifier check: letting go must always be possible.
+    fn release_with(&mut self, events: Vec<PlannedEvent>) -> Result<Vec<String>, String> {
+        if self.held.is_empty() {
+            return Ok(Vec::new());
+        }
+        let names = self.held.names();
+        self.held.clear();
+        let mut first_err: Option<String> = None;
+        for event in &events {
+            let ops = match input::ops(std::slice::from_ref(event)) {
+                Ok(ops) => ops,
+                Err(err) => {
+                    first_err.get_or_insert(err);
+                    continue;
+                }
+            };
+            for op in &ops {
+                if let Err(err) = self.exec(op) {
+                    first_err.get_or_insert(err);
+                }
+            }
+        }
+        if let Err(err) = self.x.conn.sync().map_err(e) {
+            first_err.get_or_insert(err);
+        }
+        match first_err {
+            None => Ok(names),
+            Some(err) => Err(format!("input: releasing {} failed: {err}", names.join(", "))),
+        }
     }
 
     fn fake(&self, kind: u8, detail: u8, x: i16, y: i16) -> Result<(), String> {
@@ -634,7 +705,15 @@ impl XTestInput {
             if let (Some(s), true) = (shift_code, press) {
                 self.fake(xproto::KEY_PRESS_EVENT, s, 0, 0)?;
             }
-            self.fake(kind, code, 0, 0)?;
+            // A borrowed shift never stays down when the key fails.
+            let posted = self.fake(kind, code, 0, 0);
+            if posted.is_err()
+                && press
+                && let Some(s) = shift_code
+            {
+                let _ = self.fake(xproto::KEY_RELEASE_EVENT, s, 0, 0);
+            }
+            posted?;
             if let (Some(s), false) = (shift_code, press) {
                 self.fake(xproto::KEY_RELEASE_EVENT, s, 0, 0)?;
             }
@@ -689,34 +768,40 @@ impl Input for XTestInput {
         if self.user_holds_modifier()? {
             return Err("bad_command: the user holds a modifier key".into());
         }
-        for op in input::ops(events)? {
-            match op {
-                Op::Motion { x, y } => {
-                    self.fake(xproto::MOTION_NOTIFY_EVENT, 0, x.floor() as i16, y.floor() as i16)?;
-                }
-                Op::Button { button, press } => {
-                    let kind = if press {
-                        xproto::BUTTON_PRESS_EVENT
-                    } else {
-                        xproto::BUTTON_RELEASE_EVENT
-                    };
-                    self.fake(kind, keysyms::x_button(button), 0, 0)?;
-                }
-                Op::Scroll { x_button, count } => {
-                    for _ in 0..count {
-                        self.fake(xproto::BUTTON_PRESS_EVENT, x_button, 0, 0)?;
-                        self.fake(xproto::BUTTON_RELEASE_EVENT, x_button, 0, 0)?;
-                    }
-                }
-                Op::Key { keysym, press } => self.key(keysym, press)?,
-                Op::Sleep { ms } => {
-                    self.x.conn.flush().map_err(e)?;
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
+        // Plan every event first: an unknown key refuses the whole batch
+        // before anything is sent. Then post event by event, so `held`
+        // follows exactly what went out.
+        let per_event: Vec<Vec<Op>> = events
+            .iter()
+            .map(|event| input::ops(std::slice::from_ref(event)))
+            .collect::<Result<_, _>>()?;
+        for (event, ops) in events.iter().zip(&per_event) {
+            for op in ops {
+                if let Err(err) = self.exec(op) {
+                    // Part of the batch may have gone out: let go of
+                    // everything the agent holds before reporting it.
+                    let _ = self.release_all();
+                    return Err(err);
                 }
             }
+            self.held.apply(event);
         }
         self.x.conn.sync().map_err(e)?;
         Ok("hid-events")
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.held.names()
+    }
+
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        let events = self.held.release_events();
+        self.release_with(events)
+    }
+
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        let events = self.held.let_go_events();
+        self.release_with(events)
     }
 }
 

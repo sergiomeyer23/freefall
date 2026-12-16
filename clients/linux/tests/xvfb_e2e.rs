@@ -194,8 +194,7 @@ fn xvfb_end_to_end() {
     // 7. The whole client against the real brain (fake model), Private mode.
     if let Ok(python) = std::env::var("FREEFALL_PYTHON") {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-        let fixture = PathBuf::from(std::env::var_os("FREEFALL_FIXTURE_STATUS").unwrap());
-        let data = fixture.parent().unwrap().join("brain");
+        let data = root.join(".scratch/fake-brain-linux");
         std::fs::create_dir_all(&data).unwrap();
         let mut brain = Command::new(python)
             .arg(root.join("clients/scripts/fake_brain.py"))
@@ -223,12 +222,17 @@ fn xvfb_end_to_end() {
             private: Some("freefall-fixture".into()),
             fake: false,
             seconds: 20,
+            drive_consent: false,
+            voice: false,
+            voice_tool: None,
         };
         assert!(real.monitor.is_some(), "the XInput2 monitor started");
         let monitor = freefall_linux::require_monitor(Mode::DryRun, real.monitor).unwrap();
         let hooks = RunHooks {
             target: real.target.unwrap_or(FAKE_TARGET),
             user_events: freefall_linux::user_monitor(monitor),
+            disclosure: None,
+            voice: None,
         };
         let out = runner::run_with(freefall_linux::CLIENT_NAME, &args, real.backends, hooks).unwrap();
         drop(brain.stdin.take());

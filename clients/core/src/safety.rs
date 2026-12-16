@@ -126,12 +126,15 @@ impl InputArbiter {
     }
 }
 
-/// What a client without UI answers to `confirm.request`.
+/// What a client answers to `confirm.request`. `Deny` is the safe default
+/// for a client without UI; `Prompt` asks the person at the terminal (the
+/// session's confirmer) and still denies on timeout, EOF or no confirmer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConfirmPolicy {
     #[default]
     Deny,
     Approve,
+    Prompt,
 }
 
 /// May a command with `cmd_mode` run in a session in `session_mode`?
