@@ -73,6 +73,33 @@ def salvar_config(dados):
     (PASTA_CONFIG / "config.json").write_text(json.dumps(dados, indent=1) + "\n")
 
 
+def _linhas_do_env():
+    try:
+        return (PASTA_CONFIG / ".env").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def ler_chave():
+    """A chave do Gemini guardada no .env, ou None."""
+    for linha in _linhas_do_env():
+        nome, igual, valor = linha.partition("=")
+        if igual and nome.strip() == "GEMINI_API_KEY":
+            return valor.strip().strip("\"'") or None
+    return None
+
+
+def salvar_chave(chave):
+    """Grava no .env (só o dono lê) sem mexer nas outras linhas."""
+    linhas = [l for l in _linhas_do_env() if l.partition("=")[0].strip() != "GEMINI_API_KEY"]
+    PASTA_CONFIG.mkdir(parents=True, exist_ok=True)
+    novo = PASTA_CONFIG / ".env.novo"
+    novo.unlink(missing_ok=True)
+    with os.fdopen(os.open(novo, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f:
+        f.write("\n".join([*linhas, f"GEMINI_API_KEY={chave}"]) + "\n")
+    os.replace(novo, PASTA_CONFIG / ".env")
+
+
 def problema_do_modelo(modelo, tem_chave):
     """O que impede o modelo de funcionar, em português, ou None."""
     fornecedor, _, nome = modelo.partition(":")

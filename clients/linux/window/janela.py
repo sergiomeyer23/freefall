@@ -15,9 +15,8 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("Wnck", "3.0")
-gi.require_version("Secret", "1")
 gi.require_version("XApp", "1.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, Secret, Wnck, XApp  # noqa: E402
+from gi.repository import Gdk, Gio, GLib, Gtk, Wnck, XApp  # noqa: E402
 
 import nucleo  # noqa: E402
 
@@ -33,21 +32,6 @@ CSS = b"""
 .cartao { border: 2px solid #c01c28; border-radius: 6px; padding: 10px; }
 .real { color: #c01c28; font-weight: bold; }
 """
-
-ESQUEMA = Secret.Schema.new("org.freefall.janela", Secret.SchemaFlags.NONE,
-                            {"servico": Secret.SchemaAttributeType.STRING})
-
-
-def ler_chave():
-    try:
-        return Secret.password_lookup_sync(ESQUEMA, {"servico": "gemini"}, None)
-    except GLib.Error:
-        return None
-
-
-def salvar_chave(chave):
-    Secret.password_store_sync(ESQUEMA, {"servico": "gemini"}, Secret.COLLECTION_DEFAULT,
-                               "Freefall: chave do Gemini", chave, None)
 
 
 class Janela(Gtk.ApplicationWindow):
@@ -288,7 +272,7 @@ class Janela(Gtk.ApplicationWindow):
         self.ligando = True
         self.mostrar_estado("ligando")
         modelo = self.config["modelo"]
-        chave = ler_chave() if modelo.startswith("gemini:") else None
+        chave = nucleo.ler_chave() if modelo.startswith("gemini:") else None
 
         def trabalho():
             motivo = self.servicos.ligar(modelo, chave)
@@ -502,7 +486,7 @@ class Janela(Gtk.ApplicationWindow):
         modelos.get_child().set_text(self.config["modelo"])
         modelos.set_hexpand(True)
         chave = Gtk.Entry(visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD,
-                          placeholder_text="já salva" if ler_chave() else "cole a chave aqui")
+                          placeholder_text="já salva" if nucleo.ler_chave() else "cole a chave aqui")
         ajuda = Gtk.Label(xalign=0, use_markup=True,
                           label="<a href='https://aistudio.google.com/apikey'>Criar uma chave grátis</a>")
         nota = Gtk.Label(xalign=0, wrap=True, max_width_chars=40,
@@ -521,9 +505,9 @@ class Janela(Gtk.ApplicationWindow):
             return
         if nova:
             try:
-                salvar_chave(nova)
-            except GLib.Error as e:
-                self.erro(f"Não consegui guardar a chave: {e.message}")
+                nucleo.salvar_chave(nova)
+            except OSError as e:
+                self.erro(f"Não consegui guardar a chave: {e.strerror}")
         mudou = bool(modelo) and modelo != self.config["modelo"]
         if mudou:
             self.config["modelo"] = modelo

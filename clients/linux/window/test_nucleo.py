@@ -8,6 +8,7 @@ cliente não estiver compilado.
 import os
 import queue
 import socket
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -34,6 +35,15 @@ class Traducao(unittest.TestCase):
         self.assertIn("PARAR", nucleo.texto_do_erro("busy", "a task is already running"))
         self.assertIn("boom", nucleo.texto_do_erro("capture", "boom"))
         self.assertIn("xyz", nucleo.texto_do_erro("novo_codigo", "xyz"))
+
+    def test_chave_no_env(self):
+        with tempfile.TemporaryDirectory() as pasta, mock.patch.object(nucleo, "PASTA_CONFIG", Path(pasta)):
+            self.assertIsNone(nucleo.ler_chave())
+            (Path(pasta) / ".env").write_text("OUTRA=1\nGEMINI_API_KEY=velha\n")
+            nucleo.salvar_chave("nova=com-igual")
+            self.assertEqual(nucleo.ler_chave(), "nova=com-igual")
+            self.assertEqual((Path(pasta) / ".env").read_text(), "OUTRA=1\nGEMINI_API_KEY=nova=com-igual\n")
+            self.assertEqual((Path(pasta) / ".env").stat().st_mode & 0o777, 0o600)
 
     def test_modelo(self):
         self.assertIn("chave", nucleo.problema_do_modelo("gemini:x", False))
