@@ -19,6 +19,7 @@ gi.require_version("XApp", "1.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Wnck, XApp  # noqa: E402
 
 import nucleo  # noqa: E402
+import voz  # noqa: E402
 
 ESTADOS = {"ocioso": "Pronto", "pensando": "Pensando…", "agindo": "Agindo…",
            "pausado": "Pausado, esperando você", "ligando": "Ligando…", "fora": "Desligado"}
@@ -59,6 +60,9 @@ class Janela(Gtk.ApplicationWindow):
         self._montar()
         self._seguir_janela_ativa()
         self._bandeja()
+        self.gravador = voz.Gravador()
+        self.tem_atalho = voz.escutar_atalho(
+            lambda: GLib.idle_add(self.comecar_a_ouvir), lambda: GLib.idle_add(self.parar_de_ouvir))
         GLib.timeout_add(1000, self._batida)
         self.connect("delete-event", lambda *_: (self.sair(), True)[1])
         self.ligar()
@@ -133,6 +137,11 @@ class Janela(Gtk.ApplicationWindow):
         self.enviar.connect("clicked", lambda *_: self.pedir())
         self.linha.pack_start(self.entrada, True, True, 0)
         self.linha.pack_start(self.enviar, False, False, 0)
+        self.botao_falar = Gtk.Button.new_from_icon_name("audio-input-microphone-symbolic", Gtk.IconSize.BUTTON)
+        self.botao_falar.set_tooltip_text("Segure para falar (ou segure Ctrl+Alt+Espaço)")
+        self.botao_falar.connect("button-press-event", lambda _b, e: e.button == 1 and self.comecar_a_ouvir())
+        self.botao_falar.connect("button-release-event", lambda _b, e: e.button == 1 and self.parar_de_ouvir())
+        self.linha.pack_start(self.botao_falar, False, False, 0)
         caixa.pack_start(self.linha, False, False, 0)
 
         parar = Gtk.Button(label="PARAR")
@@ -206,7 +215,9 @@ class Janela(Gtk.ApplicationWindow):
 
     def atualizar_aviso(self):
         nuvem = self.config["modelo"].startswith("gemini:")
-        self.nuvem.set_text("Atenção: nesta IA (Gemini), a imagem da sua tela vai para o Google a cada pedido." if nuvem else "")
+        enviado = [o for o, vai in (("a imagem da sua tela", nuvem), ("a sua voz", self.config["voz"] == "gemini")) if vai]
+        nuvem = bool(enviado)
+        self.nuvem.set_text(f"Atenção: com o Gemini, {' e '.join(enviado)} vão para o Google." if enviado else "")
         self.nuvem.set_visible(nuvem and not self.compacta)
 
     def escrever(self, texto, marca="acao"):
@@ -370,6 +381,9 @@ class Janela(Gtk.ApplicationWindow):
         if not texto or self.tarefa or self.pendente is not None:
             return
         self.entrada.set_text("")
+        self.pedir_texto(texto)
+
+    def pedir_texto(self, texto):
         self.barra_erro.hide()
         self.ultimo_pedido = texto
         self.escrever(f"Você: {texto}", "voce")
@@ -379,6 +393,62 @@ class Janela(Gtk.ApplicationWindow):
             self.depois_de_ligar = texto
         else:
             self.mandar(texto)
+
+    # ---------- voz ----------
+
+    def comecar_a_ouvir(self):
+        if self.gravador.gravando:
+            return False
+        if self.config["voz"] != "gemini":
+            self.mostrar()
+            self.erro("A voz ainda não foi configurada.")
+        elif not self.gravador.comecar():
+            self.erro("Não encontrei o gravador do microfone (parecord).")
+        else:
+            self.rotulo_estado.set_markup(
+                "<span foreground='#c01c28' size='large'>●</span> <b>Ouvindo</b>  (solte para enviar)")
+        return False
+
+    def parar_de_ouvir(self):
+        if not self.gravador.gravando:
+            return False
+        pcm = self.gravador.terminar()
+        self.mostrar_estado(self.estado)
+        if not voz.tem_fala(pcm):
+            self.escrever("Não ouvi nada. Segure enquanto fala.")
+            return False
+        motor = self.config["voz"]
+        chave = nucleo.ler_chave()
+        if not chave:
+            self.erro("Falta a chave do Gemini. Abra as Configurações e cole a chave.")
+            return False
+        self.rotulo_estado.set_markup("<b>Entendendo o que você falou…</b>")
+
+        def trabalho():
+            try:
+                texto, falha = voz.transcrever(pcm, motor, chave), None
+            except (OSError, ValueError) as e:
+                texto, falha = "", str(e)
+            GLib.idle_add(self.ouvi, texto, falha)
+
+        threading.Thread(target=trabalho, daemon=True).start()
+        return False
+
+    def ouvi(self, texto, falha):
+        self.mostrar_estado(self.estado)
+        if falha:
+            self.erro(f"Não consegui entender o áudio.\nDetalhe: {falha[:200]}")
+        elif not texto:
+            self.escrever("Não entendi. Fale de novo.")
+        elif voz.e_parar(texto):
+            # A voz para, mas nunca aprova uma confirmação.
+            self.escrever(f"Você falou: {texto}", "voce")
+            self.parar()
+        elif self.tarefa or self.pendente is not None:
+            self.escrever(f"Ouvi “{texto}”, mas já há um pedido em andamento. Diga “pare” para interromper.")
+        else:
+            self.pedir_texto(texto)
+        return False
 
     def mandar(self, texto):
         """Devolve o foco ao outro programa, encolhe e só então envia."""
@@ -536,6 +606,7 @@ class Janela(Gtk.ApplicationWindow):
 
     def sair(self):
         self.cancelar_pendente()
+        self.gravador.terminar()
         self.hide()
         self.servicos.fechar()
         self.get_application().quit()

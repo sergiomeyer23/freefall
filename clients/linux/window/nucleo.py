@@ -65,7 +65,8 @@ def ler_config():
         dados = json.loads((PASTA_CONFIG / "config.json").read_text())
     except (OSError, ValueError):
         dados = {}
-    return {"modelo": os.environ.get("FREEFALL_MODELO") or dados.get("modelo") or MODELO_PADRAO}
+    return {"modelo": os.environ.get("FREEFALL_MODELO") or dados.get("modelo") or MODELO_PADRAO,
+            "voz": dados.get("voz")}
 
 
 def salvar_config(dados):
