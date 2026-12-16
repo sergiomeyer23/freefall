@@ -31,6 +31,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from urllib.parse import quote_plus
 
 from .act.keys import parse_combo
 from .platforms import resolve_platform
@@ -68,6 +69,44 @@ _ABRIR_NOMES = {
     "navegador": "Firefox",
     "calculadora": "Calculator",
 }
+# "pesquisar X" opens the results page: nothing is typed, no Return, so the
+# gate has no unknown field to ask about. YouTube unless the user says Google.
+_PESQUISAR = re.compile(
+    r"(?:por favor,?\s+)?(?:(?:abra|abre|abrir)\s+(?:o\s+)?(?P<abre>youtube|google)\s+e\s+)?"
+    r"(?P<verbo>pesquisar?|pesquise|buscar?|busque|procurar?|procure)"
+    r"(?:\s+(?:no|em)\s+(?P<antes>youtube|google))?(?:\s+(?:por|sobre))?\s+(?P<q>.+?)"
+    r"(?:\s+(?:no|em)\s+(?P<depois>youtube|google))?(?:,?\s+por favor)?[.!?]*",
+    re.I,
+)
+# Not a plain web search: a second step, another place, or something on screen.
+_NAO_PESQUISA = re.compile(
+    r"[,;]|[.!?]\s|\b(?:e|depois|então)\s+(?:toc|toqu|cli[cq]|abr|envi|mand|compr|pag|apag|exclu|delet|entr|baix|salv|"
+    r"coloc|assist|escolh|fech|digit|escrev|ouv|d[êe]\b)"
+    r"|\b(?:tela|página|arquivo|pasta|computador|aqui|ness[ea]|nest[ea]|e-?mails?|gmail|whatsapp)\b"
+    r"|\b(?:no|na|em)\s+(?:netflix|spotify|amazon|mercado livre|instagram|facebook|tiktok|wikip[eé]dia)\b",
+    re.I,
+)
+_BUSCA = {
+    "youtube": "https://www.youtube.com/results?search_query=",
+    "google": "https://www.google.com/search?q=",
+}
+
+
+def _pesquisa(request: str) -> str | None:
+    """The results page for a whole-request search in Portuguese, or None."""
+    if not (m := _PESQUISAR.fullmatch(request)) or _NAO_PESQUISA.search(m["q"]):
+        return None
+    site = m["depois"] or m["antes"] or m["abre"]
+    # "procure o botão" may mean on screen: "procurar" needs the site named.
+    if not site and m["verbo"].lower().startswith("procur"):
+        return None
+    q = m["q"].strip(" \"'“”")
+    if not q or not q.isprintable():
+        return None
+    url = _BUSCA[(site or "youtube").lower()] + quote_plus(q)
+    return url if len(url) <= MAX_LINK_CHARS else None  # too long: the model handles it
+
+
 _SCROLL = re.compile(
     r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
@@ -224,6 +263,8 @@ def match(
         # "Calculator" and "Firefox" are the Linux menu names.
         if alvo.startswith("https://") or resolve_platform(platform) == "linux":
             return Intent("open", text=alvo)
+    if resolve_platform(platform) == "linux" and (url := _pesquisa(request)):
+        return Intent("open", text=url)
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)

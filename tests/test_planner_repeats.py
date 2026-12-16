@@ -118,6 +118,28 @@ def test_dry_run_stops_when_the_plan_starts_over():
     assert sum("repeated" in c or "skipped" in c for c in brain.confirmed) == 2  # only `press win` ran twice
 
 
+def test_search_in_portuguese_opens_the_results_page():
+    youtube = "https://www.youtube.com/results?search_query="
+    google = "https://www.google.com/search?q="
+    for text, url in (
+        ("pesquisar Zé Pagodinho.", youtube + "Z%C3%A9+Pagodinho"),
+        ("Pesquise por samba no YouTube, por favor.", youtube + "samba"),
+        ("pesquisar no Google receita de bolo", google + "receita+de+bolo"),
+        ("abrir o YouTube e pesquisar Zezé Di Camargo e Luciano", youtube + "Zez%C3%A9+Di+Camargo+e+Luciano"),
+        ("procure gatos no youtube", youtube + "gatos"),
+    ):
+        assert instant.match(text, platform="linux") == instant.Intent("open", text=url), text
+    for text in (
+        "pesquisar samba e tocar o primeiro",
+        "pesquisar samba, depois enviar para Ana",
+        "procure o botão de enviar",
+        "pesquisar o e-mail do banco",
+        "pesquisar filmes na Netflix",
+        "pesquisar isso na tela",
+    ):
+        assert instant.match(text, platform="linux") is None, text
+
+
 def test_open_in_portuguese_runs_without_the_model():
     for text, target in (
         ("abra o youtube", "https://youtube.com"),
@@ -125,7 +147,7 @@ def test_open_in_portuguese_runs_without_the_model():
         ("abra a calculadora", "Calculator"),
     ):
         assert instant.match(text, platform="linux") == instant.Intent("open", text=target), text
-    for text in ("abra o youtube e procure gatos", "abra o arquivo", "feche o youtube"):
+    for text in ("abra o youtube e veja gatos", "abra o arquivo", "feche o youtube"):
         assert instant.match(text, platform="linux") is None, text
 
 

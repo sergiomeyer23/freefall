@@ -1,7 +1,8 @@
 //! `open "..."`: start a web site or an installed app with no keyboard or
 //! pointer, so it does not matter which window has the focus. Only bare
 //! `http(s)://host` addresses (no path or query, so nothing can be smuggled
-//! out in one) and apps listed in the desktop's menu. No shell is involved.
+//! out in one), the Google and YouTube results pages, and apps listed in the
+//! desktop's menu. No shell is involved.
 
 use std::fs;
 use std::path::PathBuf;
@@ -22,6 +23,17 @@ fn bare_site(url: &str) -> Option<&str> {
         && host.contains('.')
         && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
         && !host.starts_with(['.', '-']);
+    ok.then_some(url)
+}
+
+/// The only addresses that may carry a query: a search, already URL-encoded.
+fn search_page(url: &str) -> Option<&str> {
+    let query = url
+        .strip_prefix("https://www.youtube.com/results?search_query=")
+        .or_else(|| url.strip_prefix("https://www.google.com/search?q="))?;
+    let ok = !query.is_empty()
+        && query.len() <= 600
+        && query.chars().all(|c| c.is_ascii_alphanumeric() || "+%._~-".contains(c));
     ok.then_some(url)
 }
 
@@ -72,6 +84,7 @@ pub fn resolve(name: &str, dirs: &[PathBuf]) -> Result<Target, String> {
     let name = name.trim();
     if name.contains("://") || name.starts_with("mailto:") {
         return bare_site(name)
+            .or_else(|| search_page(name))
             .map(|u| Target::Site(u.to_string()))
             .ok_or_else(|| "bad_command: open takes only a site address like https://example.com".into());
     }
@@ -140,6 +153,24 @@ pub fn open(name: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_pages_take_an_encoded_query_only() {
+        for url in [
+            "https://www.youtube.com/results?search_query=Z%C3%A9+Pagodinho",
+            "https://www.google.com/search?q=receita+de+bolo",
+        ] {
+            assert_eq!(resolve(url, &[]), Ok(Target::Site(url.into())), "{url}");
+        }
+        for url in [
+            "https://www.google.com/search?q=",
+            "https://www.google.com/search?q=a&url=x",
+            "https://www.google.com/url?q=a",
+            "https://www.google.com.evil.com/search?q=a",
+        ] {
+            assert!(resolve(url, &[]).is_err(), "{url}");
+        }
+    }
 
     #[test]
     fn only_bare_sites() {
