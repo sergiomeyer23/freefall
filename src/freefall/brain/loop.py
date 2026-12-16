@@ -93,7 +93,14 @@ RETARGET_POLL_S = 0.05
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
+OPEN_WAIT_S = 3.0
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
+
+
+def _open_key(cmd: Command) -> str:
+    """`https://www.youtube.com/` and `youtube.com` are the same thing to open."""
+    name = cmd.args["text"].strip().lower().removeprefix("https://").removeprefix("http://")
+    return name.removeprefix("www.").rstrip("/")
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -394,6 +401,9 @@ class Brain:
         # Dry-run only: every action line of the run, to see the plan start over.
         self._run_actions: list[str] = []
         self._restarted = False
+        # What `open` already started in this run: it is never started twice.
+        self._opened_keys: set[str] = set()
+        self._reopen_warned = False
         self.replans_skipped = 0  # stale-plan checks the element table answered without a frame upload
         # Areas (changed_rect) that changed on their own during this task, not
         # right after an action: a video, a ticker, an animated ad.
@@ -1311,11 +1321,17 @@ class Brain:
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
         if cmd.verb == "open" and res.error is None:
+            self._opened_keys.add(_open_key(cmd))
             # A URL names a resource, not the browser or mail app that handles it.
             if SCHEME.match(cmd.args["text"].strip()):
                 self._opened = None
             else:
                 self._opened = res.opened_app or cmd.args["text"]
+            # A started program takes seconds to show. Any other change on
+            # screen would end the settle wait first, and the planner, not
+            # seeing it, would open it again.
+            if not self.cfg.dry_run and res.opened_app and resolve_platform(self.cfg.platform) == "linux":
+                await asyncio.sleep(OPEN_WAIT_S)
         if res.error:
             timing.extra["error"] = res.error
             self._not_run(cmd)
@@ -1751,6 +1767,8 @@ class Brain:
             self._restarted = self._restarted or (len(seen) >= 4 and seen[-2:] == seen[:2])
             if self._restarted:
                 return True
+        if cmd.verb == "open" and _open_key(cmd) in self._opened_keys:
+            return True
         return self._repeat_streak >= 1 and self._turn_actions == self._prev_actions[: i + 1]
 
     def _after_repeat(self, changes0: int | None, result: RunResult) -> bool:
@@ -1766,6 +1784,14 @@ class Brain:
         acts = self._turn_actions
         if not acts:
             return False  # a turn without actions (say, wait) neither repeats nor resets
+        if len(self._repeat_blocked) == len(acts) and all(a.startswith("open ") for a in acts):
+            # Only asking again for what is already open: say so once, then stop.
+            if self._reopen_warned:
+                result.status, result.summary = "done", "already open"
+                return True
+            self._reopen_warned = True
+            self.feedback.append("That is already open. Do not open it again: do what is left, or write done.")
+            return False
         # Counted, not timed: a changed frame pushed during the turn can carry
         # the same clock reading as the turn's start where the clock is coarse.
         moved = changes0 is not None and getattr(self.ring, "changes", changes0) > changes0

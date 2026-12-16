@@ -56,6 +56,18 @@ _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you
 # For trailing words (also app, folder and key below), match only the last
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
+# "abra o youtube": the whole request, nothing after the name, else the model
+# plans it. Sites open by address; apps by the name the desktop menu has.
+_ABRIR = re.compile(r"(?:por favor,?\s+)?(?:abra|abre|abrir)\s+(?:(?:o|a)\s+)?(.+?)(?:,?\s+por favor)?[.!]*", re.I)
+_ABRIR_NOMES = {
+    "youtube": "https://youtube.com",
+    "gmail": "https://mail.google.com",
+    "google": "https://google.com",
+    "whatsapp": "https://web.whatsapp.com",
+    "firefox": "Firefox",
+    "navegador": "Firefox",
+    "calculadora": "Calculator",
+}
 _SCROLL = re.compile(
     r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
@@ -208,6 +220,10 @@ def match(
     request = _POLITE.sub("", text.strip())
     if please := _PLEASE_SUFFIX.search(request):
         request = request[: please.start()].rstrip().removesuffix(",")
+    if (abrir := _ABRIR.fullmatch(request)) and (alvo := _ABRIR_NOMES.get(abrir[1].lower())):
+        # "Calculator" and "Firefox" are the Linux menu names.
+        if alvo.startswith("https://") or resolve_platform(platform) == "linux":
+            return Intent("open", text=alvo)
     if match_open := re.fullmatch(r"open\s+(.+)", request, re.I):
         rest = match_open[1]
         quoted = _quoted(rest)
