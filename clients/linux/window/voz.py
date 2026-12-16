@@ -1,24 +1,33 @@
-"""Voz da janela: segurar, falar, soltar.
+"""Voz da janela: segurar e falar, ou mãos livres chamando "Computador".
 
 O som só existe na memória e vai para o Gemini virar texto, e só quando a
-configuração tem `"voz": "gemini"`. Sem isso, nada é gravado.
+configuração tem `"voz": "gemini"`. Sem isso, nada é gravado. Em mãos livres
+(`"maos_livres": true`) o microfone fica aberto e cada trecho com som vai para
+o Gemini; só o que começa com "Computador" vira pedido.
 """
 
 import array
 import base64
 import io
 import json
+import queue
 import re
 import shutil
 import subprocess
 import threading
+import time
+import unicodedata
 import urllib.request
 import wave
+from collections import deque
 
 TAXA = 16000
 MAXIMO_S = 30
 MODELO_GEMINI = "gemini-3.1-flash-lite"
 PARAR = {"pare", "para", "parar", "pare tudo", "parar tudo", "cancela", "cancelar", "cancele", "stop"}
+CANCELAR = {"cancela", "cancelar", "cancele", "nao"}
+CONFIRMAR = {"confirmar", "confirmo", "confirma", "confirmado"}
+BLOCO = TAXA // 10 * 2  # 0,1 s de som
 
 
 class Gravador:
@@ -86,8 +95,114 @@ def limpar(texto):
     return " ".join(re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", texto).split()).strip(" \"'")
 
 
+def simples(texto):
+    """Minúsculas, sem acento nem pontuação nas pontas."""
+    sem = "".join(c for c in unicodedata.normalize("NFD", texto.lower()) if not unicodedata.combining(c))
+    return " ".join(sem.split()).strip(" .!?,;:\"'")
+
+
 def e_parar(texto):
-    return texto.lower().strip(" .!?,") in PARAR
+    return simples(texto) in PARAR
+
+
+def chamado(texto):
+    """O que vem depois de "Computador"; None quando a frase não é para o Freefall."""
+    m = re.match(r"\W*(?:(?:ok|ei|oi|o|ô)\W+)?computador\b\W*(.*)", texto, re.IGNORECASE | re.DOTALL)
+    return m.group(1).strip() if m else None
+
+
+def _nivel(bloco):
+    amostras = array.array("h", bloco[: len(bloco) // 2 * 2])
+    return (sum(a * a for a in amostras) / len(amostras)) ** 0.5 if amostras else 0.0
+
+
+class Cortador:
+    """Separa o som contínuo em falas: começa no som alto e termina em 0,9 s de calma."""
+
+    def __init__(self):
+        self.piso = 100.0  # barulho de fundo, ajustado enquanto ninguém fala
+        self.antes = deque(maxlen=3)
+        self.fala = bytearray()
+        self.calmos = 0
+        self.inicio = 0.0
+
+    def bloco(self, bloco):
+        """A fala completa (bytes) quando ela termina; senão None."""
+        nivel = _nivel(bloco)
+        alto = nivel > max(350.0, self.piso * 3)
+        if not self.fala:
+            if not alto:
+                self.piso = 0.9 * self.piso + 0.1 * nivel
+                self.antes.append(bloco)
+                return None
+            self.inicio = time.monotonic()
+            self.fala += b"".join(self.antes) + bloco
+            self.antes.clear()
+            self.calmos = 0
+            return None
+        self.fala += bloco
+        self.calmos = 0 if alto else self.calmos + 1
+        cheio = len(self.fala) >= TAXA * 2 * MAXIMO_S
+        if self.calmos < 9 and not cheio:
+            return None
+        if cheio:
+            self.piso = nivel  # barulho que não acaba: passa a ser o fundo
+        pcm = bytes(self.fala)
+        self.fala.clear()
+        return pcm if tem_fala(pcm) else None
+
+
+class Ouvinte:
+    """Microfone aberto. Para cada fala chama `ao_ouvir(texto, inicio, falha)` em outra linha."""
+
+    def __init__(self, chave, ao_ouvir):
+        self._chave = chave
+        self._ao_ouvir = ao_ouvir
+        self._fila = queue.Queue(maxsize=3)
+        self._proc = None
+
+    def comecar(self):
+        programa = shutil.which("parecord")
+        if programa is None:
+            return False
+        self._proc = proc = subprocess.Popen(
+            [programa, "--raw", "--format=s16le", f"--rate={TAXA}", "--channels=1", "--latency-msec=30"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        def ouvir():
+            cortador = Cortador()
+            while bloco := proc.stdout.read(BLOCO):
+                if (pcm := cortador.bloco(bloco)) and not self._fila.full():
+                    self._fila.put((pcm, cortador.inicio))
+            if self._proc is proc:
+                self._ao_ouvir("", 0.0, "o microfone parou")
+
+        def entender():
+            while (item := self._fila.get()) is not None and self._proc is proc:
+                pcm, inicio = item
+                try:
+                    texto, falha = transcrever(pcm, "gemini", self._chave), None
+                except (OSError, ValueError) as e:
+                    texto, falha = "", str(e)
+                if self._proc is proc and (texto or falha):
+                    self._ao_ouvir(texto, inicio, falha)
+
+        threading.Thread(target=ouvir, daemon=True).start()
+        threading.Thread(target=entender, daemon=True).start()
+        return True
+
+    def parar(self):
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        while not self._fila.empty():
+            self._fila.get_nowait()
+        self._fila.put(None)
 
 
 def _wav(pcm):

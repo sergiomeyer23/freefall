@@ -66,7 +66,8 @@ def ler_config():
     except (OSError, ValueError):
         dados = {}
     return {"modelo": os.environ.get("FREEFALL_MODELO") or dados.get("modelo") or MODELO_PADRAO,
-            "voz": dados.get("voz")}
+            "voz": dados.get("voz"),
+            "maos_livres": bool(dados.get("maos_livres"))}
 
 
 def salvar_config(dados):
