@@ -28,6 +28,7 @@
 //! mapping, portal parsing) are pure and tested on any OS.
 
 pub mod atspi;
+pub mod audio;
 pub mod ax;
 pub mod display;
 pub mod input;
@@ -60,6 +61,7 @@ use freefall_client_core::runner::{self, Args, FAKE_TARGET, RunHooks};
 use freefall_client_core::safety::ConfirmPolicy;
 use freefall_client_core::session::UserMonitor;
 use freefall_client_core::transport::WsTransport;
+use freefall_client_core::voice::Voice;
 use freefall_client_core::{Client, ClientConfig};
 
 use crate::monitor::ChannelMonitor;
@@ -152,6 +154,7 @@ fn run_ipc(a: Args) -> i32 {
     if !a.fake {
         eprintln!("{}", disclosure(&a));
     }
+    let fake = a.fake; // `a` moves into `connect`
     let connect = Box::new(move |mode: Mode| {
         if mode == Mode::Drive && token.is_none() {
             return Err("drive needs a brain started by this window".into());
@@ -179,7 +182,10 @@ fn run_ipc(a: Args) -> i32 {
         let created = client.start(Duration::from_secs(5))?;
         Ok((client, created))
     });
-    ipc::serve(connect, std::io::BufReader::new(std::io::stdin()), std::io::stdout())
+    let voice = (!fake).then(|| Box::new(audio::PulseVoice::default()) as Box<dyn Voice>);
+    let timing = std::env::var_os("FREEFALL_TIMING_LOG").map(std::path::PathBuf::from);
+    let input = std::io::BufReader::new(std::io::stdin());
+    ipc::serve_with_voice(connect, voice, timing, input, std::io::stdout())
 }
 
 /// The Linux backends for this session.

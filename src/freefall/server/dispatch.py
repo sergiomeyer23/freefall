@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import uuid
@@ -15,7 +16,7 @@ from ..clock import ActionTiming
 from ..commands import COORD_VERBS, ELEMENT_REF_VERBS, GUIDE_VERBS, MUTATING, Command, describe_command, parse_line
 from ..elements import _clean_text
 from ..act.keys import normalize_key
-from ..safety.gate import MODIFIER_KEYS, SafetyGate, _unside
+from ..safety.gate import MODIFIER_KEYS, UNREAD, SafetyGate, _unside
 from ..tasks.routines import Recording
 
 
@@ -118,6 +119,35 @@ class WireGate(SafetyGate):
 
         self.held = session.held
         self.line = session.typed_line
+        self.points: dict[int, tuple[int, int] | None] = {}  # pixel actions whose target is unknown
+        self.reader = None
+        self.named: dict[int, str] = {}  # what a pixel action lands on, for the card
+
+    async def read_point(self, at, frame) -> str:
+        """What is written at `at`, from the grounding model; UNREAD (which
+        asks) when it cannot say."""
+        if at is None or frame is None:
+            return UNREAD
+        try:
+            if self.reader is None:
+                from ..live.resolve import ProviderGrounder  # live imports the server side
+
+                self.reader = ProviderGrounder(self.s.cfg.grounder, self.s.cfg)
+            async with asyncio.timeout(6):
+                return await self.reader.read(at[0], at[1], frame) or UNREAD
+        except Exception:
+            return UNREAD
+
+    async def assess(self, cmd, frame=None, context="", under="", targets=(), *args, **kwargs):
+        missing = object()
+        at = self.points.pop(id(cmd), missing)
+        # Opt-in (config read_click_targets); Dry-run posts nothing, so it
+        # does not spend the call.
+        if at is not missing and self.live and self.s.cfg.read_click_targets and self.s.cfg.grounder:
+            under = await self.read_point(at, frame)
+        if under:
+            self.named[id(cmd)] = under
+        return await super().assess(cmd, frame, context, under, targets, *args, **kwargs)
 
     def reported_held(self) -> set[str]:
         """Keys the client says are down (client.state `held`), named as the
@@ -153,16 +183,22 @@ class WireGate(SafetyGate):
             if verdict.reason.startswith("target is ")
             else (verdict.reason if verdict.reason.startswith("the focused element") else "")
         )
+        # A pixel action says what it lands on, whatever made it ask.
+        target = target or self.named.pop(id(cmd), "")
         what = f"{cmd.raw} ({target})" if target else describe_command(cmd)
-        approved = await s.request(
-            key,
-            "confirm.request",
-            60,
-            confirm_id=key,
-            cmd_id=s.cmd_id,
-            summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
-            countdown_s=60,
-        )
+        s.confirming += 1
+        try:
+            approved = await s.request(
+                key,
+                "confirm.request",
+                60,
+                confirm_id=key,
+                cmd_id=s.cmd_id,
+                summary=what + (" (held: " + ", ".join(sorted(self.held)) + ")" if self.held else ""),
+                countdown_s=60,
+            )
+        finally:
+            s.confirming -= 1
         await s.label("Working")
         return approved is True
 
@@ -541,7 +577,30 @@ class SessionBrain(Brain):
         await self.report_updates()
         return result
 
-    async def raw(self, lines):
+    aim = ""  # what a Live `act` line's pointer lands on (live/agent.py)
+
+    def _plan(self, cmd):
+        """Without an element table (Linux, Windows) the gate would see only
+        "click 471 528": name what is there, or have the gate read it."""
+        at = self._pointer_at
+        plan = super()._plan(cmd)
+        v, a = cmd.verb, cmd.args
+        if v in ("click", "double") and "x" in a:
+            at = (a["x"], a["y"])
+        elif v == "drag":
+            at = (a["x2"], a["y2"])
+        elif not (v in ("hold", "release") and a.get("key") in ("mouse", "all")):
+            return plan
+        if plan["targets"]:
+            return plan
+        if self.aim:
+            plan["under"] = self.aim
+        elif a.get("key") != "all":
+            self.gate.points[id(cmd)] = at
+        return plan
+
+    async def raw(self, lines, aim=""):
+        self.aim = aim
         frame = self.ring.newest()
         if not frame or not lines:
             raise ValueError("need a frame and at least one command")

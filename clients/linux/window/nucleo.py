@@ -6,6 +6,7 @@ A janela nunca captura a tela nem clica: isso é só do `freefall-linux --ipc`.
 import json
 import os
 import secrets
+import re
 import shlex
 import shutil
 import socket
@@ -18,6 +19,8 @@ from pathlib import Path
 AQUI = Path(__file__).resolve().parent
 PORTA = int(os.environ.get("FREEFALL_PORTA", "8765"))
 PASTA_CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "freefall-janela"
+PALAVRA = "computador"
+ACHAR_NA_TELA = "gemini:gemini-3.5-flash-lite"  # modelo pequeno, só para achar onde clicar
 MODELO_PADRAO = "gemini:gemini-3.1-flash-lite"
 MODELOS = [MODELO_PADRAO, "ollama:qwen2.5vl:7b", "ollama:qwen2.5vl:3b"]
 
@@ -32,6 +35,7 @@ ERROS = {
     "timeout": "O pedido demorou demais. Parei.",
     "dry_run_only": "Este modelo de teste só funciona em Simulação.",
     "missing_key": "Falta a chave da IA. Abra as Configurações.",
+    "voice": "Este cliente não tem suporte a microfone.",
 }
 
 
@@ -66,8 +70,14 @@ def ler_config():
     except (OSError, ValueError):
         dados = {}
     return {"modelo": os.environ.get("FREEFALL_MODELO") or dados.get("modelo") or MODELO_PADRAO,
-            "voz": dados.get("voz"),
             "maos_livres": bool(dados.get("maos_livres"))}
+
+
+def registro_de_tempos():
+    """Arquivo onde o cérebro e o cliente anotam quanto cada etapa demorou."""
+    pasta = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "freefall-janela"
+    pasta.mkdir(parents=True, exist_ok=True)
+    return str(pasta / "tempos.log")
 
 
 def salvar_config(dados):
@@ -130,6 +140,12 @@ def texto_do_erro(codigo, mensagem):
 
 def descrever(linha):
     """Um comando do agente em português; None quando não interessa ao usuário."""
+    # O que há no ponto ou no item vem entre parênteses no fim: mostre ao usuário.
+    alvo = re.match(r"(.*?\S) \((?!held:)(.*)\)$", linha)
+    if alvo and (frase := descrever(alvo[1])):
+        avisos = {"unread target": "não consegui ler o que há ali",
+                  "the focused element is unknown": "não sei o que está selecionado"}
+        return f"{frase} — {avisos[alvo[2]]}" if alvo[2] in avisos else f"{frase} — alvo: {alvo[2]}"
     try:
         partes = shlex.split(linha)
     except ValueError:
@@ -240,8 +256,12 @@ class Servicos:
         token = secrets.token_urlsafe(32)
         env = dict(os.environ, FREEFALL_OWNER_TOKEN=token, FREEFALL_EXIT_WITH_APP="1", PYTHONUNBUFFERED="1")
         env["PYTHONPATH"] = str(raiz() / "src")
-        if modelo.startswith("gemini:") and chave:
+        # Escuta contínua: só age com o nome, diz "Certo." na hora e anota os tempos.
+        env.update(FREEFALL_WAKE_WORD=PALAVRA, FREEFALL_LIVE_ACK="1", FREEFALL_TIMING_LOG=registro_de_tempos())
+        if chave:
             env["GEMINI_API_KEY"] = chave
+            env["FREEFALL_GROUNDER"] = ACHAR_NA_TELA
+            env["FREEFALL_READ_CLICK_TARGETS"] = "1"  # a trava lê o que há no ponto antes de clicar
         PASTA_CONFIG.mkdir(parents=True, exist_ok=True)
         args = [achar_python(), "-P", "-m", "freefall", "serve", "--port", str(self.porta),
                 "--provider", modelo, "--decider", "local"]
@@ -267,6 +287,7 @@ class Servicos:
         _encerrar(self.cliente)
         env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")}
         env.pop("FREEFALL_OWNER_TOKEN", None)
+        env["FREEFALL_TIMING_LOG"] = registro_de_tempos()
         if self._token:
             env["FREEFALL_OWNER_TOKEN"] = self._token
         args = [achar_cliente(), "--ipc", "--brain", f"ws://127.0.0.1:{self.porta}/v1/session"]

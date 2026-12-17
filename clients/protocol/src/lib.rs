@@ -409,6 +409,29 @@ pub struct TaskUpdated {
     pub title: String,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveState {
+    pub on: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveTranscript {
+    /// "user" or "agent".
+    pub role: String,
+    /// Everything said so far in this utterance (the last 400 characters).
+    pub text: String,
+    #[serde(default, rename = "final")]
+    pub is_final: bool,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LiveActivity {
+    pub who: String,
+    pub active: bool,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -420,6 +443,9 @@ pub enum BrainEvent {
     Error(ErrorEvent),
     AxQuery(AxQuery),
     TaskUpdated(TaskUpdated),
+    LiveState(LiveState),
+    LiveTranscript(LiveTranscript),
+    LiveActivity(LiveActivity),
     Other(String),
 }
 
@@ -448,6 +474,9 @@ impl BrainEvent {
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
+            ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
+            ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
             other if BRAIN_TO_CLIENT.contains(&other) => BrainEvent::Other(other.to_string()),
             other => return Err(format!("unknown event {other}")),
         })

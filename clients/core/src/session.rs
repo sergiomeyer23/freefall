@@ -108,6 +108,9 @@ pub struct Client<T: Transport> {
     pub said: Vec<String>,
     pub labels: Vec<String>,
     pub results: Vec<CommandResult>,
+    /// Live agent voice (PCM16 24 kHz mono) not yet played.
+    pub voice_out: Vec<Vec<u8>>,
+    audio_seq: u32,
 }
 
 impl<T: Transport> Client<T> {
@@ -138,6 +141,8 @@ impl<T: Transport> Client<T> {
             said: Vec::new(),
             labels: Vec::new(),
             results: Vec::new(),
+            voice_out: Vec::new(),
+            audio_seq: 0,
         }
     }
 
@@ -169,10 +174,12 @@ impl<T: Transport> Client<T> {
             CaptureScope::Private { name, .. } => Some(name.clone()),
             CaptureScope::FullScreen { .. } => None,
         };
-        let mut capabilities = vec![CAPABILITIES[0].to_string()];
-        if target_app.is_some() {
-            capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
-        }
+        // Both read the bound target's elements. Without one the answer is
+        // always empty, and Live would poll it before asking the grounding model.
+        let capabilities: Vec<String> = match target_app {
+            Some(_) => CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+            None => Vec::new(),
+        };
         // The brain uses the first display until the frame metadata arrives.
         let mut displays = self.b.capture.displays();
         if self.cfg.platform.as_deref() == Some("windows")
@@ -210,6 +217,22 @@ impl<T: Transport> Client<T> {
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
+    }
+
+    /// Start the always-on voice session; `live.state` says whether it did.
+    pub fn live_start(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_START, &json!({ "speak": true }))
+    }
+
+    pub fn live_stop(&mut self) -> Result<(), String> {
+        self.send(ev::LIVE_STOP, &json!({}))
+    }
+
+    /// Microphone audio for the live session, PCM16 24 kHz mono.
+    pub fn send_audio(&mut self, pcm: &[u8]) -> Result<(), String> {
+        self.audio_seq += 1;
+        self.t
+            .send_binary(media::encode(MediaKind::AudioIn, self.now(), self.audio_seq, pcm))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
@@ -321,7 +344,14 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(frame)) => {
+                if let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&frame)
+                    && !self.stopped
+                {
+                    self.voice_out.push(pcm.to_vec());
+                }
+                return Ok(None);
+            }
             Some(Incoming::Closed) => return Err("brain closed the session".into()),
             Some(Incoming::Text(t)) => t,
         };
@@ -394,7 +424,12 @@ impl<T: Transport> Client<T> {
                     },
                 )?;
             }
-            BrainEvent::TaskUpdated(_) | BrainEvent::Other(_) => {}
+            // Live events are for the window: `--ipc` reads them from `pump`.
+            BrainEvent::TaskUpdated(_)
+            | BrainEvent::LiveState(_)
+            | BrainEvent::LiveTranscript(_)
+            | BrainEvent::LiveActivity(_)
+            | BrainEvent::Other(_) => {}
         }
         Ok(())
     }

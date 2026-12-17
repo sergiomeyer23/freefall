@@ -544,6 +544,8 @@ CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type"
 # question), `type #N "..."` like type (deny rules too). `focus #N` only moves
 # keyboard focus inside the target app, like a move: no risk check.
 TEXT_VERBS = {"type", "el_type"}
+# `under` for a pixel action whose target nobody could read: it asks.
+UNREAD = "unread target"
 
 # Fast path (first tier). Pressing an ordinary text field by its element id
 # only moves focus, and one line typed into it by id cannot send, delete or
@@ -895,6 +897,8 @@ class SafetyGate:
         help "Move to Trash", a Submit button); or a button in a dialog whose
         title or text is risky (OK under "Delete Report 12?"), unless the
         button backs out (Cancel, No)."""
+        if under == UNREAD:
+            return "what would be clicked could not be read"
         if under and risky(under):
             return f"target is {under}"
         for el in SafetyGate._elements(cmd, targets):

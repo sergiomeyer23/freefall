@@ -13,6 +13,9 @@ from ..redact import redact_provider_text
 from .base import ProviderError, StreamTiming
 
 DEFAULT_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=10.0)
+# httpx drops an idle connection after 5 s: nearly every spoken command would
+# pay a new TLS handshake.
+LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=120.0)
 USER_AGENT = "freefall/0.1"
 
 # base URL -> (event loop, pooled client). An httpx.AsyncClient belongs to
@@ -36,6 +39,7 @@ def client(base_url: str = "") -> httpx.AsyncClient:
         # Match doctor: a local model should not require NO_PROXY to be reachable.
         c = httpx.AsyncClient(
             timeout=DEFAULT_TIMEOUT,
+            limits=LIMITS,
             headers={"user-agent": USER_AGENT},
             trust_env=not _is_loopback(httpx.URL(base_url).host),
         )

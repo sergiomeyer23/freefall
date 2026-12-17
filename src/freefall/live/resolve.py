@@ -13,16 +13,20 @@ target and this module finds it.
 from __future__ import annotations
 
 import asyncio
+import io
 import re
 import time
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable
 
 from ..commands import POINTER, Command, parse_line
 from ..elements import ElementStore, ElementTable
+from ..providers import _http
 from ..providers.base import Message
 from ..types import Frame
 
+_SAID = re.compile(r'^say\s+"(.*)"$')
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"}
 BUTTON_ROLES = {
     "AXButton",
@@ -117,6 +121,7 @@ class Found:
     ms: float
     score: float = 1.0
     role: str = ""
+    seen: str = ""  # what the grounder read at the point: untrusted screen text
 
     def as_dict(self) -> dict[str, Any]:
         return {"x": self.x, "y": self.y, "label": self.label, "via": self.via, "ms": round(self.ms, 1)}
@@ -211,7 +216,17 @@ class ProviderGrounder:
         self.input_tokens = 0
         self.output_tokens = 0
 
-    async def locate(self, target: str, frame: Frame) -> tuple[int, int] | None:
+    async def warm(self) -> None:
+        """Open the connection before the first command needs it. No key, no
+        screen, no tokens: a bare GET that is expected to be refused."""
+        base = getattr(self.provider, "base_url", None)
+        if base and base.startswith("https://"):
+            with suppress(Exception):
+                await _http.client(base).get(base)
+
+    async def locate(self, target: str, frame: Frame) -> tuple[int, int, str] | None:
+        """(x, y, what is written there) for a described target. The safety
+        gate judges the text read on screen, not only the description."""
         from ..commands import GRID, NORM1000, coordinate_space, grid_to_frame
 
         grid = coordinate_space(self.provider) == NORM1000  # e.g. Gemini models point on a 0-1000 grid
@@ -222,10 +237,43 @@ class ProviderGrounder:
         )
         prompt = (
             f"Click the center of: {target}.\n"
-            f'Reply with exactly one line `click X Y` {units}, or `say "not found"` if it is not visible.'
+            f'Reply with exactly two lines: `click X Y` {units}, then `say "..."` with the text written on '
+            f'that element (for an icon, what it does: send, delete, buy). If it is not visible: `say "not found"`.'
         )
+        text = await self._ask(prompt, frame)
+        lines = text.splitlines()
+        seen = next((m[1] for line in lines if (m := _SAID.match(line.strip()))), "")
+        for line in lines:
+            if grid:
+                p = parse_line(line, width=GRID + 1, height=GRID + 1)
+                p = grid_to_frame(p, frame.width, frame.height) if isinstance(p, Command) else p
+            else:
+                p = parse_line(line, width=frame.width, height=frame.height)
+            if isinstance(p, Command) and p.verb in POINTER and "x" in p.args:
+                return int(p.args["x"]), int(p.args["y"]), seen[:80]
+        return None
+
+    async def read(self, x: int, y: int, frame: Frame) -> str:
+        """The text of the control at (x, y), read from a crop around the
+        point; "" when the model cannot tell. For clicks that did not come
+        with a description (a typed task's pixel click)."""
+        from PIL import Image
+
+        img = Image.open(io.BytesIO(frame.jpeg))
+        box = (max(0, x - 120), max(0, y - 40), min(img.width, x + 120), min(img.height, y + 40))
+        out = io.BytesIO()
+        img.crop(box).convert("RGB").save(out, "JPEG", quality=90)
+        crop = replace(frame, jpeg=out.getvalue(), width=box[2] - box[0], height=box[3] - box[1])
+        prompt = (
+            'A click will land on the center of this screen crop. Reply with exactly one line `say "..."` with '
+            'the text written on the control there (for an icon, what it does: send, delete, buy), or `say ""`.'
+        )
+        lines = (await self._ask(prompt, crop)).splitlines()
+        return next((m[1] for line in lines if (m := _SAID.match(line.strip()))), "")[:80]
+
+    async def _ask(self, prompt: str, frame: Frame) -> str:
         msgs = [
-            Message("system", "You are a GUI grounding model. Output one command line only."),
+            Message("system", "You are a GUI grounding model. Output command lines only."),
             Message("user", prompt),
         ]
         text = ""
@@ -235,15 +283,7 @@ class ProviderGrounder:
         t = getattr(self.provider, "timing", None)
         self.input_tokens += getattr(t, "input_tokens", 0) or 0
         self.output_tokens += getattr(t, "output_tokens", 0) or 0
-        for line in text.splitlines():
-            if grid:
-                p = parse_line(line, width=GRID + 1, height=GRID + 1)
-                p = grid_to_frame(p, frame.width, frame.height) if isinstance(p, Command) else p
-            else:
-                p = parse_line(line, width=frame.width, height=frame.height)
-            if isinstance(p, Command) and p.verb in POINTER and "x" in p.args:
-                return int(p.args["x"]), int(p.args["y"])
-        return None
+        return text
 
 
 AxQuery = Callable[[], Awaitable[list[dict] | None]]
@@ -365,7 +405,13 @@ class Resolver:
             if pt:
                 self.stats["grounder"] += 1
                 return Found(
-                    pt[0], pt[1], target, f"grounder:{self.grounder.name}", (time.perf_counter() - t0) * 1000, 0.7
+                    pt[0],
+                    pt[1],
+                    target,
+                    f"grounder:{self.grounder.name}",
+                    (time.perf_counter() - t0) * 1000,
+                    0.7,
+                    seen=pt[2],
                 )
         self.stats["miss"] += 1
         return None

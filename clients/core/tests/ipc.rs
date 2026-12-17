@@ -7,10 +7,12 @@ use std::time::Duration;
 
 use freefall_client_core::fakes::{self, FakeHandles};
 use freefall_client_core::ipc::{Event, Ipc, Limits, State, Status};
+use freefall_client_core::media::{self, MediaKind};
 use freefall_client_core::privacy::{CaptureScope, TargetBinding};
 use freefall_client_core::protocol::Mode;
 use freefall_client_core::safety::ConfirmPolicy;
 use freefall_client_core::transport::{Incoming, MemTransport, Transport, mem_pair};
+use freefall_client_core::voice::Voice;
 use freefall_client_core::{Client, ClientConfig};
 use serde_json::{Value, json};
 
@@ -36,7 +38,12 @@ impl Brain {
                     let v: Value = serde_json::from_str(&t).unwrap();
                     out.push((v["type"].as_str().unwrap().to_string(), v["data"].clone()));
                 }
-                Incoming::Binary(_) => {}
+                Incoming::Binary(frame) => {
+                    if let Ok((MediaKind::AudioIn, _, _, pcm)) = media::decode(&frame) {
+                        let silent = pcm.iter().all(|&b| b == 0);
+                        out.push(("audio".into(), json!({ "silent": silent })));
+                    }
+                }
                 Incoming::Closed => break,
             }
         }
@@ -386,4 +393,143 @@ fn drive_is_a_new_session_and_bad_lines_are_not_echoed() {
     assert!(!serde_json::to_string(&events).unwrap().contains("segredo"));
     r.ipc.line(r#"{"type":"quit"}"#).unwrap();
     assert!(r.ipc.quit());
+}
+
+#[derive(Default)]
+struct Sound {
+    open: bool,
+    mic: Vec<u8>,
+    played: usize,
+    flushed: usize,
+}
+
+struct FakeVoice(Rc<RefCell<Sound>>);
+
+impl Voice for FakeVoice {
+    fn start(&mut self) -> Result<(), String> {
+        self.0.borrow_mut().open = true;
+        Ok(())
+    }
+    fn stop(&mut self) {
+        self.0.borrow_mut().open = false;
+    }
+    fn read(&mut self) -> Result<Vec<u8>, String> {
+        Ok(std::mem::take(&mut self.0.borrow_mut().mic))
+    }
+    fn play(&mut self, pcm: &[u8]) {
+        self.0.borrow_mut().played += pcm.len();
+    }
+    fn flush(&mut self) {
+        self.0.borrow_mut().flushed += 1;
+    }
+}
+
+fn speech() -> Vec<u8> {
+    [0x00, 0x20].repeat(2400) // 100 ms, loud
+}
+
+impl Rig {
+    fn listening() -> (Rig, Rc<RefCell<Sound>>) {
+        let mut rig = Rig::new(Limits::default(), false);
+        let sound = Rc::new(RefCell::new(Sound::default()));
+        rig.ipc.set_voice(Box::new(FakeVoice(sound.clone())));
+        rig.send(r#"{"type":"live","on":true}"#);
+        assert_eq!(rig.brain(|b| b.got("live.start")), [json!({"speak": true})]);
+        rig.live_up();
+        (rig, sound)
+    }
+
+    fn live_up(&mut self) {
+        self.brain(|b| b.say("live.state", json!({"on": true, "provider": "p"})));
+        let events = self.run();
+        assert!(events.contains(&Event::Live {
+            on: true,
+            muted: false,
+            error: None
+        }));
+    }
+
+    fn hear(&mut self, sound: &Rc<RefCell<Sound>>) -> Vec<Value> {
+        sound.borrow_mut().mic = speech();
+        self.run();
+        self.brain(|b| b.got("audio"))
+    }
+
+    fn agent_speaks(&mut self) {
+        let frame = media::encode(MediaKind::VoiceOut, 1.0, 1, &[1; 4800]);
+        self.brain(|b| b.0.send_binary(frame).unwrap());
+        self.run();
+    }
+}
+
+#[test]
+fn live_voice_goes_both_ways_and_never_hears_itself() {
+    let (mut rig, sound) = Rig::listening();
+    assert_eq!(rig.hear(&sound), [json!({"silent": false})]);
+    rig.agent_speaks();
+    assert_eq!(sound.borrow().played, 4800);
+    assert_eq!(rig.hear(&sound), [json!({"silent": true})]);
+}
+
+#[test]
+fn an_open_card_silences_the_agent_but_hears_the_user() {
+    let (mut rig, sound) = Rig::listening();
+    rig.agent_speaks();
+    rig.brain(|b| {
+        b.say(
+            "confirm.request",
+            json!({"confirm_id": "k1", "cmd_id": "c1", "summary": "click (send)", "countdown_s": 60}),
+        )
+    });
+    rig.run();
+    assert!(sound.borrow().flushed > 0, "what was queued is dropped");
+    rig.agent_speaks();
+    assert_eq!(sound.borrow().played, 4800, "nothing plays under a card");
+    std::thread::sleep(Duration::from_millis(600)); // the room's echo
+    assert_eq!(rig.hear(&sound), [json!({"silent": false})]);
+}
+
+#[test]
+fn stop_silences_at_once_and_listening_restarts_in_a_new_session() {
+    let (mut rig, sound) = Rig::listening();
+    rig.send(r#"{"type":"stop"}"#);
+    assert!(!sound.borrow().open);
+    assert_eq!(rig.brain(|b| b.got("computer.input.nack"))[0]["scope"], json!("escape"));
+    let sessions = rig.brains.borrow().len();
+    std::thread::sleep(Duration::from_millis(1100));
+    rig.run();
+    assert_eq!(rig.brains.borrow().len(), sessions + 1);
+    assert_eq!(rig.brain(|b| b.got("live.start")).len(), 1);
+    assert!(sound.borrow().open);
+}
+
+#[test]
+fn mute_sends_silence_then_nothing_and_off_closes_the_microphone() {
+    let (mut rig, sound) = Rig::listening();
+    rig.send(r#"{"type":"mute","on":true}"#);
+    let mut heard = Vec::new();
+    for _ in 0..12 {
+        heard.extend(rig.hear(&sound));
+    }
+    assert_eq!(heard.len(), 10, "one second of silence");
+    assert!(heard.iter().all(|a| a["silent"] == json!(true)));
+    rig.send(r#"{"type":"live","on":false}"#);
+    assert_eq!(rig.brain(|b| b.got("live.stop")).len(), 1);
+    assert!(!sound.borrow().open);
+}
+
+#[test]
+fn a_silent_window_also_ends_listening() {
+    let limits = Limits {
+        silence: Duration::from_millis(200),
+        ..Limits::default()
+    };
+    let mut rig = Rig::new(limits, false);
+    let sound = Rc::new(RefCell::new(Sound::default()));
+    rig.ipc.set_voice(Box::new(FakeVoice(sound.clone())));
+    rig.send(r#"{"type":"live","on":true}"#);
+    std::thread::sleep(Duration::from_millis(250));
+    let events = rig.run();
+    assert!(errors(&events).contains(&"window_silent"));
+    assert!(!sound.borrow().open);
 }

@@ -21,25 +21,42 @@ import sys
 import time
 from dataclasses import dataclass, field
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageChops
 
 from .. import draw
 from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..config import Config
 from ..decide.base import Question
+from ..decide.local import risky
 from ..types import Frame, ToolSpec
 from .base import LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
+from .timing import Timing
+from .wake import WakeGate
 
-LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+CERTO = Path(__file__).with_name("certo.pcm")  # "Certo.", PCM16 24 kHz
+WORDS_WAIT_S = 1.5  # a tool call can arrive before the transcript that asked for it
+_PC = {"win32": "Windows PC", "linux": "Linux PC (Linux Mint)"}.get(sys.platform, "Mac")
+_MOD = "cmd" if sys.platform == "darwin" else "ctrl"
+_LINUX = (
+    """
+Going to a website, searching, or starting an app: use one open line, not clicks through menus. open "https://youtube.com", open "https://www.youtube.com/results?search_query=jazz", open "https://www.google.com/search?q=cotacao+do+dolar", open "Firefox".
+Reply in the user's language. Never say something was done before its tool result says so."""
+    if sys.platform.startswith("linux")
+    else ""
+)
+
+LIVE_PROMPT = f"""You are Freefall, a voice and screen assistant on the user's {_PC}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
 
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
 Tools:
 - act(lines): run Freefall command lines in order, one per item:
     click @"target"    double @"target"    move @"target"    scroll @"target" 0 5
-    type "text"        press enter         press {"ctrl" if sys.platform == "win32" else "cmd"}+a       wait 300
+    type "text"        press enter         press {_MOD}+a       wait 300
   @"target" is a short description of a visible element ("search field", "Search button", "second result"); Freefall locates it. A ref from find (@t1) also works. Never write pixel coordinates.
   To fill a field: click @"the field", then type "text", then press enter if it should submit.
 - find(target): check whether an element exists and where; returns a ref like t1.
@@ -51,7 +68,16 @@ Tools:
   @"target" becomes the target's centre. Drawings fade after a few seconds; Esc clears them.
 - task(op, text): op "delegate" hands long or multi-app jobs to the planner (it works while you keep talking; you get a note when it ends), "add" notes a task for later, "status" lists tasks, "stop" stops the delegated job.
 
-If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word."""
+If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction. Spelled letters ("J E V") mean that exact word.
+A Freefall confirmation card is answered only by the user: never click it, type into it or act while it is open.{_LINUX}"""
+
+
+def live_prompt(wake: str = "") -> str:
+    if not wake:
+        return LIVE_PROMPT
+    return f"""{LIVE_PROMPT}
+The user calls you "{wake}". Anything not said to you by that name (other people, a video, a phone call) is not for you: stay silent and call no tool."""
+
 
 TOOLS = [
     ToolSpec(
@@ -225,6 +251,10 @@ def act_failed(status: str) -> bool:
 
 
 class LiveAgent:
+    ack: bytes = b""
+    timing = Timing()  # off; __init__ reads the path from the config
+    _outlived: frozenset[str] | set[str] = frozenset()
+
     def __init__(
         self,
         session,
@@ -256,6 +286,7 @@ class LiveAgent:
         self.trace: list[dict[str, Any]] = []
         self.metrics = LiveMetrics()
         self.refs: dict[str, Found] = {}
+        self._last_aim = ""  # for `hold mouse` / `release mouse` (no point of their own)
         self.tasks: set[asyncio.Task] = set()
         self._tool_tasks: dict[str, asyncio.Task] = {}
         self._cancelled_calls: set[str] = set()
@@ -271,16 +302,31 @@ class LiveAgent:
         self.agent_text = ""
         self.user_text = ""
         self.closed = False
+        cfg = getattr(session, "cfg", None)
+        if not isinstance(cfg, Config):
+            cfg = Config()
+        # Hands-free: only what is said to the assistant may act (wake.py).
+        self.gate = WakeGate(cfg.wake_word)
+        self.timing = Timing(cfg.timing_log)
+        self.ack = CERTO.read_bytes() if speak and cfg.live_ack else b""
+        self._awaiting_words = False  # speech started, no transcript of it yet
+        self._voice_end: float | None = None
+        self._timed: set[str] = set()  # stages already timed for this request
+        self._holder: asyncio.Task | None = None  # the tool inside its act turn
+        self._outlived: set[str] = set()  # cancelled by the server, kept for the card
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        await self.backend.connect(live_prompt(self.gate.word), TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
             asyncio.create_task(self._frames()),
             asyncio.create_task(self._audio()),
         ]
+        # Open the grounding model's connection now, not on the first click.
+        if warm := getattr(getattr(self.resolver, "grounder", None), "warm", None):
+            self.loops.append(asyncio.create_task(warm()))
 
     async def close(self) -> None:
         self.closed = True
@@ -309,6 +355,19 @@ class LiveAgent:
             self.audio_q.put_nowait(pcm)
         except asyncio.QueueFull:
             pass
+
+    def _since_voice(self, stage: str) -> None:
+        """Log the time from the end of the user's speech, once per request."""
+        if self.timing.path is None:
+            return
+        end = self.last_voice_t if self._voice_end is None else self._voice_end
+        if stage not in self._timed and end > -1e9:
+            self._timed.add(stage)
+            self.timing.line(stage, self.s.clock.now() - end)
+
+    def _may_speak(self) -> bool:
+        # Quiet while a card is open: the voice must not reach the mic and answer it.
+        return self.gate.addressed and not getattr(self.s, "confirming", 0)
 
     # ------------------------------------------------------------------- pumps
     async def _audio(self) -> None:
@@ -392,6 +451,7 @@ class LiveAgent:
     async def _on_event(self, ev: LiveEvent) -> None:
         s = self.s
         if ev.kind == "tool_call":
+            self._since_voice("planejamento")
             if ev.call_id and (ev.call_id in self._tool_tasks or ev.call_id in self._answered):
                 # The same call again (a reconnect that resends it): never a
                 # second click. A running call answers when it finishes.
@@ -420,23 +480,43 @@ class LiveAgent:
                 cid_str = str(cid)
                 task = self._tool_tasks.get(cid_str)
                 if task is not None and not task.done():
+                    if task is self._holder and getattr(s, "confirming", 0):
+                        # The server cancels when the user talks, even to say
+                        # "confirm". An open card is decided only by the user:
+                        # confirm, cancel, 60 s without an answer, or Stop.
+                        self._outlived.add(cid_str)
+                        continue
                     self._cancelled_calls.add(cid_str)
                     task.cancel()
         elif ev.kind == "transcript_in":
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
+            self._awaiting_words = False
+            if not getattr(s, "confirming", 0):  # answering a card is not a new request
+                self.gate.heard(self.user_text, s.clock.now())
+                self._since_voice("transcrição")
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-        elif ev.kind == "transcript_out":
+        elif ev.kind == "transcript_out" and self._may_speak():
             self.agent_text += ev.text
             await s.emit("live.transcript", role="agent", text=self.agent_text[-400:], final=False)
         elif ev.kind == "audio_out":
-            if self.speak:
+            if self.speak and self._may_speak():
+                self._since_voice("voz")
                 await s.emit_media(3, ev.audio)
         elif ev.kind == "activity":
             self.metrics.speech_events.append((s.clock.now(), ev.active))
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+                self._awaiting_words = True
+            if not getattr(s, "confirming", 0):
+                if ev.active:
+                    self.gate.new_utterance(s.clock.now())
+                    self.timing.turn += 1
+                    self._timed.clear()
+                    self._voice_end = None
+                else:
+                    self._voice_end = self.last_voice_t
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
             # Discard the partial reply before either turn_complete or the next reply arrives.
@@ -466,7 +546,12 @@ class LiveAgent:
             "draw": self.tool_draw,
         }.get(ev.name)
         try:
-            result = await handler(**ev.args) if handler else {"ok": False, "error": f"unknown tool {ev.name}"}
+            if refusal := await self._refusal():
+                result = {"ok": False, "error": refusal}
+            elif handler:
+                result = await handler(**ev.args)
+            else:
+                result = {"ok": False, "error": f"unknown tool {ev.name}"}
         except asyncio.CancelledError:
             if ev.call_id in self._cancelled_calls:
                 self._cancelled_calls.discard(ev.call_id)
@@ -488,12 +573,35 @@ class LiveAgent:
         )
         await self._reply(ev, result)
 
+    async def _refusal(self) -> str:
+        """Why a tool call must not run now, or ""."""
+        card = "a confirmation card is open: only the user answers it, do nothing and wait"
+        if getattr(self.s, "confirming", 0):
+            return card  # before any wait: never queued to run after the answer
+        if self.gate.word:
+            end = time.monotonic() + WORDS_WAIT_S
+            while (self._awaiting_words or not self.gate.addressed) and time.monotonic() < end:
+                await asyncio.sleep(0.05)
+            if getattr(self.s, "confirming", 0):
+                return card
+            if not self.gate.addressed:
+                return "ignored: the user did not say this to you"
+        return ""
+
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
         if ev.call_id:
             self._answered[ev.call_id] = result
             while len(self._answered) > 64:
                 self._answered.pop(next(iter(self._answered)))
         try:
+            if ev.call_id in self._outlived:
+                # The server dropped this call, so it takes a note, not a result.
+                self._outlived.discard(ev.call_id)
+                await self.backend.send_text(
+                    f"[Freefall note] The user answered the card. Your {ev.name} ended: {json.dumps(result)[:300]}. "
+                    "Do not repeat it."
+                )
+                return
             await self.backend.send_tool_result(ev.call_id, ev.name, result)
         except Exception as exc:
             self.metrics.errors.append(f"tool reply: {exc}"[:200])
@@ -503,8 +611,14 @@ class LiveAgent:
         self.refs[key] = found
         return key
 
+    async def _locate(self, target: str, **kw) -> Found | None:
+        f = await self.resolver.find(target, **kw)
+        if f is not None:
+            self.timing.line("grounding", f.ms / 1000, f.via)
+        return f
+
     async def tool_find(self, target: str = "") -> dict:
-        f = await self.resolver.find(target, wait_s=0.6)
+        f = await self._locate(target, wait_s=0.6)
         if f is None:
             return {"ok": True, "found": False, "target": target}
         await self.s.emit(
@@ -531,7 +645,7 @@ class LiveAgent:
                 parts.append(resolved[pos : m.start()])
                 desc = m.group(1) or m.group(2)
                 if desc:
-                    f = await self.resolver.find(desc)
+                    f = await self._locate(desc)
                     if f is None:
                         return None, f"could not find {desc!r} on screen"
                     self._ref(f)
@@ -563,6 +677,26 @@ class LiveAgent:
                     return None, f'{line!r}: use @"description" or a find ref, not raw coordinates'
         return resolved, None
 
+    def _aim(self, line: str) -> str:
+        """What this line's pointer lands on, for the safety gate: the
+        description and the text read on screen of the ref under its point.
+        `hold mouse` / `release mouse` have no point: the last one counts.
+        "" when the text is unknown (the gate then reads the point itself)."""
+        p = parse_line(line)
+        if not isinstance(p, Command):
+            return ""
+        if p.args.get("key") == "mouse":
+            return self._last_aim
+        if p.verb not in POINTER or "x" not in p.args and "x2" not in p.args:
+            return ""
+        x, y = (p.args["x2"], p.args["y2"]) if p.verb == "drag" else (p.args["x"], p.args["y"])
+        near = [f for f in self.refs.values() if abs(f.x - x) <= RAW_TOLERANCE_PX and abs(f.y - y) <= RAW_TOLERANCE_PX]
+        names = [n for f in near for n in (f.seen, f.label) if n]
+        self._last_aim = ""
+        if any(f.seen or f.role for f in near) or any(risky(n) for n in names):
+            self._last_aim = " / ".join(dict.fromkeys(names))
+        return self._last_aim
+
     async def tool_act(self, lines: list[str] | str = ()) -> dict:
         if isinstance(lines, str):
             lines = [l for l in lines.splitlines() if l.strip()]
@@ -580,11 +714,20 @@ class LiveAgent:
                         "done": done,
                         "error": "busy: another action is running (task stop to cancel it)",
                     }
+                self._holder = asyncio.current_task()
+                if self.ack and not {"voz", "voz (Certo)"} & self._timed and self._may_speak():
+                    self._since_voice("voz (Certo)")
+                    await self.s.emit_media(3, self.ack)
                 for line in lines[:12]:
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    t0 = self.s.clock.now()
+                    self.s.live_aim = self._aim(resolved)
                     out = await self.s.live_act([resolved])
+                    verb = resolved.split(maxsplit=1)[0] if resolved else ""
+                    self.timing.line("clique", self.s.clock.now() - t0, verb)
+                    self._since_voice("primeira ação")
                     status = out[-1] if out else "no result"
                     done.append(status)
                     self.last_act_t = self.s.clock.now()
@@ -605,7 +748,7 @@ class LiveAgent:
             line = line.strip()
             while m := REF.search(line):
                 desc = m.group(1) or m.group(2)
-                f = await self.resolver.find(desc) if desc else self.refs.get(m.group(3))
+                f = await self._locate(desc) if desc else self.refs.get(m.group(3))
                 if f is None:
                     return {"ok": False, "error": f"could not find {desc or m.group(3)!r} on screen"}
                 if desc:

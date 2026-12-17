@@ -107,8 +107,9 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 # tested_models.json: the providers catalog. update_keys.json: public keys that
-# sign the update manifest (design: src/freefall/update.py).
-freefall = ["tested_models.json", "update_keys.json"]
+# sign the update manifest (design: src/freefall/update.py). live/certo.pcm: the
+# short spoken "Certo." of live voice mode.
+freefall = ["tested_models.json", "update_keys.json", "live/certo.pcm"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

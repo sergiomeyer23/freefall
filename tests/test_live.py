@@ -781,10 +781,10 @@ def test_grounder_follows_the_provider_coordinate_space():
 
     frame = Frame(jpeg(1000, 800), 1000, 800, 0.0)
     grid = Stub("norm1000", "click 500 500")
-    assert asyncio.run(grounder(grid).locate("Search", frame)) == (500, 400)
+    assert asyncio.run(grounder(grid).locate("Search", frame)) == (500, 400, "")
     assert "0-1000 grid" in grid.prompt
     px = Stub("pixels", "click 500 500")
-    assert asyncio.run(grounder(px).locate("Search", frame)) == (500, 500)
+    assert asyncio.run(grounder(px).locate("Search", frame)) == (500, 500, "")
     assert "1000x800" in px.prompt
 
 

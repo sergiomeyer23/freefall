@@ -71,19 +71,27 @@ class Janela(Gtk.ApplicationWindow):
         self.ultimo_pedido = ""
         self.ultimo_app = None
         self.antes = None  # tamanho e posição antes de encolher
-        self.ouvinte = None  # mãos livres
+        self.escuta = False  # escuta contínua pedida
+        self.vivo = False  # o cérebro confirmou a sessão de voz
+        self.mudo = False
+        self.bloqueada = False
         self.pediu_real = False
         self.dormindo = False
-        self.chamado_ate = 0.0  # depois de um "Computador" sozinho
+        self.chamado_desde = 0.0  # depois de um "Computador" sozinho
+        self.chamado_ate = 0.0
         self.cartao_desde = 0.0
-        self.falha_de_voz = 0.0
+        self.fala = ""  # o que foi ouvido na frase atual
+        self.fala_inicio = None
+        self.falando = False
+        self.espera_fala = None
+        self.atividade = 0.0
+        self.falhas = 0
+        self.ultima_falha = 0.0
 
         self._montar()
         self._seguir_janela_ativa()
         self._bandeja()
-        self.gravador = voz.Gravador()
-        self.tem_atalho = voz.escutar_atalho(
-            lambda: GLib.idle_add(self.comecar_a_ouvir), lambda: GLib.idle_add(self.parar_de_ouvir))
+        self.tem_atalho = voz.escutar_atalho(lambda: GLib.idle_add(self.alternar_mudo), lambda: None)
         GLib.timeout_add(1000, self._batida)
         self.connect("delete-event", lambda *_: (self.sair(), True)[1])
         self.ligar()
@@ -115,7 +123,7 @@ class Janela(Gtk.ApplicationWindow):
         self.sinal_modo = self.real.connect("toggled", self.ao_trocar_modo)
         caixa.pack_start(self.seletor, False, False, 0)
 
-        self.maos = Gtk.CheckButton(label="Mãos livres: diga “Computador, …”", halign=Gtk.Align.CENTER)
+        self.maos = Gtk.CheckButton(label="Escuta contínua: diga “Computador, …”", halign=Gtk.Align.CENTER)
         self.maos.connect("toggled", lambda b: self.maos_livres(b.get_active()))
         caixa.pack_start(self.maos, False, False, 0)
 
@@ -164,11 +172,6 @@ class Janela(Gtk.ApplicationWindow):
         self.enviar.connect("clicked", lambda *_: self.pedir())
         self.linha.pack_start(self.entrada, True, True, 0)
         self.linha.pack_start(self.enviar, False, False, 0)
-        self.botao_falar = Gtk.Button.new_from_icon_name("audio-input-microphone-symbolic", Gtk.IconSize.BUTTON)
-        self.botao_falar.set_tooltip_text("Segure para falar (ou segure Ctrl+Alt+Espaço)")
-        self.botao_falar.connect("button-press-event", lambda _b, e: e.button == 1 and self.comecar_a_ouvir())
-        self.botao_falar.connect("button-release-event", lambda _b, e: e.button == 1 and self.parar_de_ouvir())
-        self.linha.pack_start(self.botao_falar, False, False, 0)
         caixa.pack_start(self.linha, False, False, 0)
 
         parar = Gtk.Button(label="PARAR")
@@ -176,6 +179,13 @@ class Janela(Gtk.ApplicationWindow):
         parar.set_tooltip_text("Para tudo. Também funciona apertando Esc duas vezes.")
         parar.connect("clicked", lambda *_: self.parar())
         caixa.pack_end(parar, False, False, 0)
+
+        # Fica junto do PARAR: continua à vista quando a janela encolhe.
+        self.botao_mudo = Gtk.Button()
+        self.botao_mudo.set_tooltip_text("Ctrl+Alt+Espaço em qualquer programa")
+        self.botao_mudo.connect("clicked", lambda *_: self.alternar_mudo())
+        caixa.pack_end(self.botao_mudo, False, False, 0)
+        self.mostrar_mudo()
 
         estilo = Gtk.CssProvider()
         estilo.load_from_data(CSS)
@@ -241,10 +251,11 @@ class Janela(Gtk.ApplicationWindow):
         self.estado = estado
         sim = "simulação" if self.modo == "dry-run" else "AÇÃO REAL"
         nome = ESTADOS[estado]
-        if self.ouvinte and self.dormindo:
-            nome += " (dormindo)"
-        elif self.ouvinte and estado == "ocioso":
-            nome = "Ouvindo"
+        if self.escuta:
+            if estado == "ocioso":
+                nome = "Microfone mudo" if self.mudo else "Ouvindo" if self.vivo else "Ligando a escuta…"
+            if self.dormindo and not self.mudo:
+                nome += " (dormindo)"
         self.rotulo_estado.set_markup(
             f"<span foreground='{CORES[estado]}' size='large'>●</span> <b>{nome}</b>  ({sim})")
         livre = not self.tarefa and self.pendente is None
@@ -253,12 +264,14 @@ class Janela(Gtk.ApplicationWindow):
         self.enviar.set_sensitive(livre)
 
     def atualizar_aviso(self):
-        nuvem = self.config["modelo"].startswith("gemini:")
-        voz_dita = "tudo o que o microfone ouvir" if self.ouvinte else "a sua voz"
-        enviado = [o for o, vai in (("a imagem da sua tela", nuvem), (voz_dita, self.config["voz"] == "gemini")) if vai]
-        nuvem = bool(enviado)
-        self.nuvem.set_text(f"Atenção: com o Gemini, {' e '.join(enviado)} vão para o Google." if enviado else "")
-        self.nuvem.set_visible(nuvem and not self.compacta)
+        if self.escuta:
+            texto = "o som do microfone e imagens da sua tela"
+        elif self.config["modelo"].startswith("gemini:"):
+            texto = "a imagem da sua tela"
+        else:
+            texto = ""
+        self.nuvem.set_text(f"Atenção: com o Gemini, {texto} vão para o Google." if texto else "")
+        self.nuvem.set_visible(bool(texto) and not self.compacta)
 
     def escrever(self, texto, marca="acao"):
         buffer = self.historico.get_buffer()
@@ -322,9 +335,10 @@ class Janela(Gtk.ApplicationWindow):
             return
         self.ligando = True
         self.pediu_real = False
+        self.vivo = False
         self.mostrar_estado("ligando")
         modelo = self.config["modelo"]
-        chave = nucleo.ler_chave() if modelo.startswith("gemini:") else None
+        chave = nucleo.ler_chave()
 
         def trabalho():
             motivo = self.servicos.ligar(modelo, chave)
@@ -336,6 +350,7 @@ class Janela(Gtk.ApplicationWindow):
     def nao_ligou(self, motivo):
         self.ligando = False
         self.depois_de_ligar = None
+        self.vivo = False
         self.encolher(False)
         self.mostrar_estado("fora")
         self.erro(motivo)
@@ -344,12 +359,26 @@ class Janela(Gtk.ApplicationWindow):
         # A causa real, quando há, já chegou como evento "error".
         self.ligando = False
         self.tarefa = False
+        self.vivo = False
+        self.esquecer_fala()
         self.cancelar_pendente()
         self.fechar_cartao()
         self.encolher(False)
         self.voltar_para_simulacao()
         self.mostrar_estado("fora")
         self.erro("O cliente do Freefall parou. Envie o pedido de novo para religar.")
+        if self.escuta and self.contar_falha():
+            # Sem isto, quem só usa a voz ficaria sem como religar.
+            GLib.timeout_add(5000, lambda: self.escuta and not self.servicos.ligado() and self.ligar() and False)
+
+    def contar_falha(self):
+        """Falso depois de três quedas seguidas: aí não insiste."""
+        agora = time.monotonic()
+        if agora - self.ultima_falha > 60:
+            self.falhas = 0
+        self.ultima_falha = agora
+        self.falhas += 1
+        return self.falhas <= 3
 
     def _batida(self):
         # Sai do laço da própria janela: se ela travar, o cliente para tudo.
@@ -357,15 +386,33 @@ class Janela(Gtk.ApplicationWindow):
         if self.confirmacao:
             resto = max(0, int(self.confirmacao[1] - time.monotonic()))
             self.prazo.set_text(f"Sem resposta em {resto} s = Cancelar")
+        self.vigiar_bloqueio()
+        parada = (not self.tarefa and self.pendente is None and not self.confirmacao and not self.falando
+                  and self.estado == "ocioso" and time.monotonic() - self.atividade > 6)
+        if self.compacta and parada:
+            self.encolher(False)
         return True
+
+    def vigiar_bloqueio(self):
+        """Tela bloqueada: para tudo e desliga o microfone (o agente digitaria no campo da senha)."""
+        bloqueada = (self.escuta or self.tarefa or self.bloqueada) and tela_bloqueada()
+        if bloqueada and not self.bloqueada:
+            self.bloqueada = True
+            self.vivo = False
+            self.servicos.enviar("live", on=False)
+            self.parar()
+        elif self.bloqueada and not bloqueada:
+            self.bloqueada = False
+            self.ouvir()
 
     def ao_evento(self, e):
         tipo = e.get("type")
         if tipo == "ready":
             self.ligando = False
+            self.dormindo = False  # sessão nova no cérebro
             self.modo = e.get("mode", "dry-run")
             self.marcar_modo(self.modo)
-            if self.ouvinte and self.modo == "dry-run" and not self.pediu_real:
+            if self.escuta and self.modo == "dry-run" and not self.pediu_real:
                 # Mãos livres age de verdade; um pedido à espera sai depois da troca.
                 self.pediu_real = True
                 self.servicos.enviar("set_mode", mode="drive")
@@ -376,10 +423,21 @@ class Janela(Gtk.ApplicationWindow):
                 self.mandar(pedido)
             elif not self.tarefa and self.pendente is None:
                 self.mostrar_estado("ocioso")
+            self.ouvir()
+        elif tipo == "live":
+            self.ao_estado_da_voz(e)
+        elif tipo == "transcript":
+            self.ao_transcrever(e)
+        elif tipo == "activity":
+            if e.get("who") == "user":
+                self.ao_falar(e.get("active"))
         elif tipo == "state":
             if self.pendente is None:
                 self.mostrar_estado(e.get("state", "ocioso"))
+            if self.escuta and self.estado in ("pensando", "agindo"):
+                self.sair_da_frente()
         elif tipo == "command":
+            self.atividade = time.monotonic()
             linha = e.get("line", "")
             # Em Simulação o "done" diz "abri" sem ter aberto nada: não mostra.
             if self.modo == "dry-run" and linha.startswith("done"):
@@ -416,6 +474,7 @@ class Janela(Gtk.ApplicationWindow):
                 if self.depois_de_ligar:
                     self.depois_de_ligar = None
                     self.escrever("Não fiz o pedido: a Ação real não ligou.", "erro")
+                self.ouvir()  # escuta assim mesmo, em Simulação
             self.erro(nucleo.texto_do_erro(codigo, e.get("message", "")))
             if codigo == "capture" and self.tarefa and self.estado == "ocioso":
                 self.tarefa = False  # o pedido nem chegou a começar
@@ -443,157 +502,201 @@ class Janela(Gtk.ApplicationWindow):
         else:
             self.mandar(texto)
 
-    # ---------- voz ----------
-
-    def comecar_a_ouvir(self):
-        # Em mãos livres o microfone já está aberto: gravar de novo repetiria o pedido.
-        if self.ouvinte or self.gravador.gravando:
-            return False
-        if self.config["voz"] != "gemini":
-            self.mostrar()
-            self.erro("A voz ainda não foi configurada.")
-        elif not self.gravador.comecar():
-            self.erro("Não encontrei o gravador do microfone (parecord).")
-        else:
-            self.rotulo_estado.set_markup(
-                "<span foreground='#c01c28' size='large'>●</span> <b>Ouvindo</b>  (solte para enviar)")
-        return False
-
-    def parar_de_ouvir(self):
-        if not self.gravador.gravando:
-            return False
-        pcm = self.gravador.terminar()
-        self.mostrar_estado(self.estado)
-        if not voz.tem_fala(pcm):
-            self.escrever("Não ouvi nada. Segure enquanto fala.")
-            return False
-        motor = self.config["voz"]
-        chave = nucleo.ler_chave()
-        if not chave:
-            self.erro("Falta a chave do Gemini. Abra as Configurações e cole a chave.")
-            return False
-        self.rotulo_estado.set_markup("<b>Entendendo o que você falou…</b>")
-
-        def trabalho():
-            try:
-                texto, falha = voz.transcrever(pcm, motor, chave), None
-            except Exception as e:  # senão a janela fica presa em "Entendendo…"
-                texto, falha = "", str(e) or type(e).__name__
-            GLib.idle_add(self.ouvi, texto, falha)
-
-        threading.Thread(target=trabalho, daemon=True).start()
-        return False
-
-    def ouvi(self, texto, falha):
-        self.mostrar_estado(self.estado)
-        if falha:
-            self.erro(f"Não consegui entender o áudio.\nDetalhe: {falha[:200]}")
-        elif not texto:
-            self.escrever("Não entendi. Fale de novo.")
-        elif voz.e_parar(texto):
-            # A voz para, mas nunca aprova uma confirmação.
-            self.escrever(f"Você falou: {texto}", "voce")
-            self.parar()
-        elif self.tarefa or self.pendente is not None:
-            self.escrever(f"Ouvi “{texto}”, mas já há um pedido em andamento. Diga “pare” para interromper.")
-        else:
-            self.pedir_texto(texto)
-        return False
-
-    # ---------- mãos livres ----------
+    # ---------- escuta contínua ----------
+    # Quem age é o cérebro, ao vivo. A janela só mostra o que ouviu e trata o
+    # que é dela: parar, dormir e a resposta a uma confirmação.
 
     def maos_livres(self, ligar):
-        if ligar == bool(self.ouvinte):
+        if ligar == self.escuta:
             return
-        if not ligar:
-            self.ouvinte.parar()
-            self.ouvinte = None
-        else:
-            chave = nucleo.ler_chave()
-            ouvinte = voz.Ouvinte(chave, lambda *a: GLib.idle_add(self.ouvi_livre, *a))
-            if not chave:
-                self.erro("Falta a chave do Gemini. Abra as Configurações e cole a chave.")
-            elif not ouvinte.comecar():
-                self.erro("Não encontrei o gravador do microfone (parecord).")
-            else:
-                self.ouvinte, self.dormindo = ouvinte, False
-                self.config["voz"] = "gemini"
-        if ligar and not self.ouvinte:
+        if ligar and not nucleo.ler_chave():
+            self.erro("Falta a chave do Gemini. Abra as Configurações e cole a chave.")
             self.maos.set_active(False)
             return
+        self.escuta, self.dormindo, self.falhas = ligar, False, 0
+        if not ligar:
+            self.vivo = self.mudo = False
+            self.esquecer_fala()
+            self.servicos.enviar("live", on=False)
+            self.servicos.enviar("mute", on=False)
         self.config["maos_livres"] = ligar
         nucleo.salvar_config(self.config)
+        self.mostrar_mudo()
         self.atualizar_aviso()
         self.mostrar_estado(self.estado)
-        if ligar and self.modo == "dry-run" and not self.ligando and not self.tarefa and self.servicos.ligado():
+        if not ligar:
+            return
+        if self.modo == "dry-run" and not self.ligando and not self.tarefa and self.servicos.ligado():
             self.pediu_real = True
-            self.servicos.enviar("set_mode", mode="drive")
+            self.servicos.enviar("set_mode", mode="drive")  # o "ready" liga a escuta
+        else:
+            self.ouvir()
 
-    def ouvi_livre(self, texto, inicio, falha):
-        if not self.ouvinte:
+    def ouvir(self):
+        if self.escuta and not self.bloqueada and not self.ligando and self.servicos.ligado():
+            if self.mudo:
+                self.servicos.enviar("mute", on=True)
+            self.servicos.enviar("live", on=True)
+
+    def alternar_mudo(self):
+        if not self.escuta:
+            self.maos.set_active(True)
             return False
-        if falha == voz.MICROFONE_PAROU:
-            # Desmarca sem salvar: na próxima vez as mãos livres voltam sozinhas.
-            self.ouvinte.parar()
-            self.ouvinte = None
-            self.maos.set_active(False)
-            self.atualizar_aviso()
-            self.mostrar_estado(self.estado)
-            self.erro("O microfone parou. Marque “Mãos livres” de novo para voltar a ouvir.")
+        self.mudo = not self.mudo
+        if self.mudo:
+            self.esquecer_fala()
+        self.servicos.enviar("mute", on=self.mudo)
+        self.mostrar_mudo()
+        self.mostrar_estado(self.estado)
+        return False
+
+    def mostrar_mudo(self):
+        if not self.escuta:
+            self.botao_mudo.set_label("Ligar o microfone")
+        elif self.mudo:
+            self.botao_mudo.set_label("Microfone mudo: voltar a ouvir")
+        else:
+            self.botao_mudo.set_label("Silenciar o microfone")
+
+    def ao_estado_da_voz(self, e):
+        estava, self.vivo = self.vivo, bool(e.get("on")) and self.escuta
+        falha = e.get("error")
+        if self.vivo and not estava and not self.mudo:
+            self.avisar_na_bandeja("Freefall: ouvindo")
+        if falha and self.escuta:
+            self.dormindo = False
+            self.esquecer_fala()
+            self.erro(f"A escuta parou.\nDetalhe: {falha[:200]}")
+            if self.contar_falha():
+                GLib.timeout_add(5000, lambda: self.ouvir() and False)
+            else:
+                self.erro("Desisti de religar a escuta. Marque “Escuta contínua” de novo para tentar.")
+                self.escuta = self.mudo = False
+                self.maos.set_active(False)  # sem salvar: na próxima vez ela volta sozinha
+                self.mostrar_mudo()
+                self.atualizar_aviso()
+        self.mostrar_estado(self.estado)
+
+    def ao_falar(self, comecou):
+        self.atividade = time.monotonic()
+        self.falando = bool(comecou)
+        if comecou:
+            self.fechar_fala()  # a frase anterior não se mistura com esta
+            self.fala_inicio = time.monotonic()
+        elif self.fala:
+            self.esperar_fala(700)
+
+    def ao_transcrever(self, e):
+        texto = e.get("text", "").strip()
+        if not texto:
+            return
+        if e.get("role") != "user":
+            if e.get("final"):
+                self.escrever(f"Freefall: {texto}", "fala")
+            return
+        self.atividade = time.monotonic()
+        if self.fala_inicio is None:
+            self.fala_inicio = time.monotonic()
+        self.fala = texto
+        ordem = voz.chamado(texto)
+        if ordem and not self.dormindo and not self.confirmacao and not self.mudo:
+            dito = voz.simples(ordem)
+            if dito not in voz.PARAR | voz.CONFIRMAR | {"dormir", "acordar"}:
+                self.ultimo_pedido = ordem
+                self.sair_da_frente()  # o cérebro pode agir antes de a frase fechar aqui
+        if e.get("final"):
+            self.fechar_fala()
+        else:
+            self.esperar_fala(1500 if self.falando else 700)
+
+    def esperar_fala(self, ms):
+        if self.espera_fala is not None:
+            GLib.source_remove(self.espera_fala)
+
+        def venceu():
+            self.espera_fala = None
+            self.fechar_fala()
             return False
-        if falha:
-            if time.monotonic() - self.falha_de_voz > 60:  # sem repetir o mesmo aviso sem parar
-                self.falha_de_voz = time.monotonic()
-                self.erro(f"Não consegui ouvir.\nDetalhe: {falha[:200]}")
-            return False
+
+        self.espera_fala = GLib.timeout_add(ms, venceu)
+
+    def esquecer_fala(self):
+        if self.espera_fala is not None:
+            GLib.source_remove(self.espera_fala)
+        self.espera_fala, self.fala, self.fala_inicio, self.falando = None, "", None, False
+
+    def fechar_fala(self):
+        texto, inicio = self.fala, self.fala_inicio
+        falando = self.falando
+        self.esquecer_fala()
+        self.falando = falando
+        if texto:
+            self.ouvi_livre(texto, inicio)
+
+    def ouvi_livre(self, texto, inicio):
         ordem = voz.chamado(texto)
         dito = voz.simples(texto if ordem is None else ordem)
-        # Com a tela bloqueada só "pare" vale: o agente digitaria no campo da senha.
+        # Com a tela bloqueada só "pare" vale.
         if dito not in voz.PARAR and tela_bloqueada():
-            return False
-        ocupado = self.tarefa or self.pendente is not None
+            return
+        ocupado = self.tarefa or self.pendente is not None or self.estado in ("pensando", "agindo", "pausado")
+        if ordem is None and inicio <= self.chamado_ate:
+            ordem, desde = texto, self.chamado_desde  # "Computador" ... pausa ... o pedido
+        else:
+            desde = inicio
         if self.confirmacao:
             if dito in voz.CANCELAR:
                 self.responder(False)
             elif dito in voz.PARAR:
                 self.parar()
-            # Permitir exige o nome, e uma fala que começou já com o cartão na tela.
-            elif ordem is not None and dito in voz.CONFIRMAR and inicio > self.cartao_desde:
+            elif ordem == "":
+                self.chamado_desde, self.chamado_ate = inicio, time.monotonic() + 8
+            # Permitir exige o nome, e uma fala que começou com o cartão já na tela
+            # (a folga cobre o atraso até o aviso de fala chegar).
+            elif ordem is not None and dito in voz.CONFIRMAR and min(inicio, desde) > self.cartao_desde + 0.6:
+                self.chamado_ate = 0.0
                 self.responder(True)
-            return False
+            return
         if ocupado and dito in voz.PARAR:  # parar não precisa do nome
             self.escrever(f"Você falou: {texto}", "voce")
             self.parar()
-            return False
+            return
         if ordem is None:
-            if inicio > self.chamado_ate:
-                return False  # não é comigo: a frase é descartada
-            ordem = texto
+            return  # não é comigo: a frase é descartada
         self.chamado_ate = 0.0
         if self.dormindo:
             if dito == "acordar":
                 self.dormindo = False
                 self.mostrar_estado(self.estado)
         elif not ordem:
-            self.chamado_ate = time.monotonic() + 8
-            self.escrever("Pode falar.", "fala")
+            self.chamado_desde, self.chamado_ate = inicio, time.monotonic() + 8
         elif dito == "dormir":
             self.dormindo = True
             self.escrever("Dormindo. Diga “Computador, acordar”.", "fala")
             self.mostrar_estado(self.estado)
         elif dito in voz.PARAR:
             self.parar()
-        elif ocupado:
-            self.escrever(f"Ouvi “{ordem}”, mas já há um pedido em andamento. Diga “pare” para interromper.")
-        else:
-            self.pedir_texto(ordem)
-        return False
+        elif dito not in voz.CONFIRMAR:
+            self.barra_erro.hide()
+            self.ultimo_pedido = ordem
+            self.escrever(f"Você: {ordem}", "voce")
+
+    def sair_da_frente(self):
+        """Antes de o agente agir: encolhe e devolve o teclado ao outro programa."""
+        self.atividade = time.monotonic()
+        tinha_foco = self.is_active()
+        self.encolher(True)
+        if tinha_foco:
+            self.focar_outro()
+
+    def focar_outro(self):
+        if self.ultimo_app is not None:
+            self.ultimo_app.activate(Gtk.get_current_event_time() or int(GLib.get_monotonic_time() / 1000) & 0xFFFFFFFF)
 
     def mandar(self, texto):
         """Devolve o foco ao outro programa, encolhe e só então envia."""
         self.encolher(True)
-        if self.ultimo_app is not None:
-            self.ultimo_app.activate(Gtk.get_current_event_time() or int(GLib.get_monotonic_time() / 1000) & 0xFFFFFFFF)
+        self.focar_outro()
 
         def agora():
             self.pendente = None
@@ -618,6 +721,7 @@ class Janela(Gtk.ApplicationWindow):
 
     def parar(self):
         self.depois_de_ligar = None
+        self.dormindo = False  # a escuta recomeça numa sessão nova
         antes_de_enviar = self.cancelar_pendente()
         self.servicos.enviar("stop")
         if antes_de_enviar or not self.tarefa:
@@ -629,13 +733,14 @@ class Janela(Gtk.ApplicationWindow):
     def abrir_cartao(self, e):
         self.confirmacao = (e.get("id"), time.monotonic() + float(e.get("deadline_s", 0)))
         self.cartao_desde = time.monotonic()
+        self.chamado_ate = 0.0  # um "Computador" dito antes não vale para o cartão
         acao = e.get("action", "")
         desc = nucleo.descrever(acao) or acao
         self.acao.set_markup(
             f"<b>{GLib.markup_escape_text(desc[:1].upper() + desc[1:])}</b>\n"
             f"Seu pedido: “{GLib.markup_escape_text(self.ultimo_pedido)}”\n"
             f"<small>Comando exato: {GLib.markup_escape_text(acao)}</small>"
-            + ("\n\nDiga <b>“Computador, confirmar”</b> ou <b>“cancelar”</b>." if self.ouvinte else ""))
+            + ("\n\nDiga <b>“Computador, confirmar”</b> ou <b>“cancelar”</b>." if self.escuta and not self.mudo else ""))
         self.prazo.set_text(f"Sem resposta em {int(e.get('deadline_s', 0))} s = Cancelar")
         self.cartao.set_no_show_all(False)
         self.cartao.show_all()
@@ -664,7 +769,7 @@ class Janela(Gtk.ApplicationWindow):
         # O clique em Permitir trouxe o foco para cá. A tecla aprovada tem que
         # cair no programa onde o agente estava, não nesta janela.
         if permitir and self.ultimo_app is not None:
-            self.ultimo_app.activate(Gtk.get_current_event_time() or int(GLib.get_monotonic_time() / 1000) & 0xFFFFFFFF)
+            self.focar_outro()
             GLib.timeout_add(300, enviar)
         else:
             enviar()
@@ -682,7 +787,7 @@ class Janela(Gtk.ApplicationWindow):
         if modo == self.modo:
             return
         self.pediu_real = True  # escolha feita à mão: as mãos livres não passam por cima
-        if modo == "drive" and not self.ouvinte:
+        if modo == "drive" and not self.escuta:
             dialogo = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.WARNING,
                                         buttons=Gtk.ButtonsType.NONE, text="Ligar a Ação real?")
             dialogo.format_secondary_text(
@@ -748,9 +853,7 @@ class Janela(Gtk.ApplicationWindow):
 
     def sair(self):
         self.cancelar_pendente()
-        self.gravador.terminar()
-        if self.ouvinte:
-            self.ouvinte.parar()
+        self.esquecer_fala()
         self.hide()
         self.servicos.fechar()
         self.get_application().quit()

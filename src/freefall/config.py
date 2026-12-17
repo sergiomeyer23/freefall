@@ -101,6 +101,14 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # and sends screen crops to the grounder.
         "live_provider",
         "grounder",
+        # Hands-free: the name Live answers to, its spoken "ok" and its timing
+        # log. A cloned repo must not drop the name check or write files.
+        "wake_word",
+        "live_ack",
+        "timing_log",
+        # Sends a crop around each pixel click to the grounder; off would drop
+        # that check.
+        "read_click_targets",
         # Session logs and run records: a cloned repo must not turn logging on
         # or point it into a folder it controls, where it could be committed.
         "data_dir",
@@ -258,6 +266,14 @@ class Config:
     live_provider: str = "gemini-live:gemini-4-live"
     grounder: str = "gemini-computer-use:gemini-3.5-flash-lite"  # "" = AX only
     live_silence_ms: int = 300  # end-of-speech silence before the live model answers
+    # Live acts only on what is said after this name; "" = on everything heard.
+    wake_word: str = ""
+    live_ack: bool = False  # say "Certo." as soon as an action starts (spoken replies only)
+    timing_log: str = ""  # file that gets one line per Live stage with its milliseconds
+    # Without an element table (Linux, Windows) the gate sees a pixel click as
+    # two numbers. On: the grounder reads what is there first (a crop of the
+    # frame), and a send, delete, pay or unreadable target asks.
+    read_click_targets: bool = False
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
     # unless that provider is picked. "" = find a trusted `codex` in the usual

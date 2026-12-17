@@ -9,9 +9,14 @@
 //! - a confirmation waits for the user, and no answer in time is a no;
 //! - Drive mode needs a brain the window started (its owner token);
 //! - a frame that cannot be captured is an `error`, never silence.
+//!
+//! With a [`Voice`], `live` turns on continuous voice: the microphone goes to
+//! the brain's live session, its voice comes back, and the screen is sent
+//! while someone speaks or the agent acts. The rules above hold there too.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
@@ -21,14 +26,30 @@ use serde_json::Value;
 use crate::protocol::{BrainEvent, Mode, SessionCreated};
 use crate::session::Client;
 use crate::transport::Transport;
+use crate::voice::{self, Voice};
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Task { text: String },
+    Task {
+        text: String,
+    },
     Stop,
-    Confirm { id: String, approved: bool },
-    SetMode { mode: String },
+    Confirm {
+        id: String,
+        approved: bool,
+    },
+    SetMode {
+        mode: String,
+    },
+    /// Turn continuous voice on or off.
+    Live {
+        on: bool,
+    },
+    /// Keep the live session but send it no sound.
+    Mute {
+        on: bool,
+    },
     Ping,
     Quit,
 }
@@ -70,6 +91,23 @@ pub enum Event {
     },
     Done {
         status: Status,
+    },
+    Live {
+        on: bool,
+        muted: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// What the live session heard or said so far in one utterance.
+    Transcript {
+        role: String,
+        text: String,
+        r#final: bool,
+    },
+    /// Speech started or ended.
+    Activity {
+        who: String,
+        active: bool,
     },
     Error {
         code: String,
@@ -117,6 +155,30 @@ impl Default for Limits {
 /// A started session in the given mode, with its own backends and monitor.
 pub type Connect<T> = Box<dyn FnMut(Mode) -> Result<(Client<T>, SessionCreated), String>>;
 
+/// How long after speech or an action the screen is still being sent.
+const AFTER_SPEECH: Duration = Duration::from_secs(4);
+const AFTER_ACTION: Duration = Duration::from_secs(6);
+/// The room still echoes after the agent's voice ends.
+const ECHO_TAIL: Duration = Duration::from_millis(500);
+/// Silence sent after a mute, so the model sees the utterance end.
+const MUTE_TAIL_BYTES: usize = 48_000;
+
+struct Live {
+    voice: Box<dyn Voice>,
+    wanted: bool,
+    /// The brain said the session is up.
+    on: bool,
+    muted: bool,
+    /// Start again (after a stop or a new client session) at this time.
+    restart_at: Option<Instant>,
+    playing_until: Instant,
+    /// The user's voice was last heard.
+    spoke: Option<Instant>,
+    acted: Option<Instant>,
+    frame: Option<Instant>,
+    mute_tail: usize,
+}
+
 struct Task {
     /// The brain's task id, known once it says the task is active.
     id: Option<Value>,
@@ -137,6 +199,8 @@ pub struct Ipc<T: Transport> {
     last_heard: Instant,
     out: Vec<Event>,
     quit: bool,
+    live: Option<Live>,
+    timing: Option<PathBuf>,
 }
 
 impl<T: Transport> Ipc<T> {
@@ -155,10 +219,33 @@ impl<T: Transport> Ipc<T> {
             last_heard: Instant::now(),
             out: Vec::new(),
             quit: false,
+            live: None,
+            timing: None,
         };
         ipc.ready(created);
         ipc.out.push(Event::State { state: State::Ocioso });
         Ok(ipc)
+    }
+
+    /// Give the session a microphone and a speaker; `live` needs them.
+    pub fn set_voice(&mut self, voice: Box<dyn Voice>) {
+        self.live = Some(Live {
+            voice,
+            wanted: false,
+            on: false,
+            muted: false,
+            restart_at: None,
+            playing_until: Instant::now().checked_sub(ECHO_TAIL).unwrap_or_else(Instant::now),
+            spoke: None,
+            acted: None,
+            frame: None,
+            mute_tail: 0,
+        });
+    }
+
+    /// Append the screen capture time to this file at each new utterance.
+    pub fn set_timing_log(&mut self, path: PathBuf) {
+        self.timing = Some(path);
     }
 
     pub fn drain(&mut self) -> Vec<Event> {
@@ -215,7 +302,11 @@ impl<T: Transport> Ipc<T> {
                 self.client.stop_all()?;
                 self.report();
                 self.finish(Status::Stopped);
+                self.live_halt();
             }
+            Request::Live { on: true } => self.live_on()?,
+            Request::Live { on: false } => self.live_off(None)?,
+            Request::Mute { on } => self.mute(on),
             Request::Confirm { id, approved } => {
                 if self.client.answer_confirm(&id, approved)? {
                     self.confirm_shown = None;
@@ -224,28 +315,217 @@ impl<T: Transport> Ipc<T> {
                     self.error("confirm_expired", "that confirmation is no longer open");
                 }
             }
-            Request::SetMode { mode } => self.set_mode(&mode),
+            Request::SetMode { mode } => self.set_mode(&mode)?,
         }
         Ok(())
     }
 
-    fn set_mode(&mut self, mode: &str) {
+    fn set_mode(&mut self, mode: &str) -> Result<(), String> {
         let Some(mode) = Mode::parse(mode).filter(|m| matches!(m, Mode::DryRun | Mode::Drive)) else {
-            return self.error("bad_request", "mode is dry-run or drive");
+            self.error("bad_request", "mode is dry-run or drive");
+            return Ok(());
         };
         if self.task.is_some() {
-            return self.error("busy", "stop the task before changing the mode");
+            self.error("busy", "stop the task before changing the mode");
+            return Ok(());
         }
         match (self.connect)(mode) {
             Ok((client, created)) => {
-                self.client = client; // dropping the old one releases what it held
+                self.replace(client);
                 self.mode = mode;
-                self.lines.clear();
                 self.confirm_shown = None;
                 self.ready(created);
                 self.set_state(State::Ocioso);
             }
             Err(e) => self.error("mode", e),
+        }
+        Ok(())
+    }
+
+    /// Use a new client session. Dropping the old one releases what it held;
+    /// its live session ends with it, so a wanted one starts again.
+    fn replace(&mut self, client: Client<T>) {
+        self.client = client;
+        self.lines.clear();
+        if let Some(live) = &mut self.live {
+            live.on = false;
+            live.restart_at = live.wanted.then(Instant::now);
+        }
+    }
+
+    fn live_wanted(&self) -> bool {
+        self.live.as_ref().is_some_and(|l| l.wanted)
+    }
+
+    fn live_event(&mut self, error: Option<String>) {
+        if let Some(l) = &self.live {
+            self.out.push(Event::Live {
+                on: l.on,
+                muted: l.muted,
+                error,
+            });
+        }
+    }
+
+    fn live_on(&mut self) -> Result<(), String> {
+        match &mut self.live {
+            None => {
+                self.error("voice", "this client has no microphone support");
+                Ok(())
+            }
+            Some(l) if l.wanted => {
+                self.live_event(None);
+                Ok(())
+            }
+            Some(l) => {
+                l.wanted = true;
+                l.restart_at = Some(Instant::now());
+                Ok(())
+            }
+        }
+    }
+
+    fn live_off(&mut self, error: Option<String>) -> Result<(), String> {
+        let Some(l) = &mut self.live else {
+            return Ok(());
+        };
+        let was = std::mem::replace(&mut l.wanted, false);
+        l.on = false;
+        l.restart_at = None;
+        l.voice.stop();
+        if was {
+            self.client.live_stop()?;
+        }
+        self.live_event(error);
+        Ok(())
+    }
+
+    /// A stop: silence at once. A wanted live session starts afresh shortly,
+    /// with no memory of what was stopped.
+    fn live_halt(&mut self) {
+        let Some(l) = &mut self.live else { return };
+        if !l.wanted {
+            return;
+        }
+        l.voice.stop();
+        l.on = false;
+        l.restart_at = Some(Instant::now() + Duration::from_secs(1));
+        self.live_event(None);
+    }
+
+    fn mute(&mut self, on: bool) {
+        if let Some(l) = &mut self.live {
+            l.muted = on;
+            l.mute_tail = if on { MUTE_TAIL_BYTES } else { 0 };
+            l.spoke = None;
+            self.live_event(None);
+        }
+    }
+
+    /// Open the microphone and ask the brain for a live session.
+    fn live_connect(&mut self) -> Result<(), String> {
+        if self.client.stopped() {
+            match (self.connect)(self.mode) {
+                Ok((client, created)) => {
+                    self.replace(client);
+                    self.ready(created);
+                }
+                Err(e) => return self.live_off(Some(e)),
+            }
+        }
+        let Some(l) = &mut self.live else { return Ok(()) };
+        l.restart_at = None;
+        if let Err(e) = l.voice.start() {
+            return self.live_off(Some(e));
+        }
+        match self.client.capture_once() {
+            Ok(true) => self.client.live_start(),
+            Ok(false) => self.live_off(Some("cannot capture the screen".into())),
+            Err(e) => self.live_off(Some(format!("cannot capture the screen: {e}"))),
+        }
+    }
+
+    /// Voice out, microphone in, and the screen while something happens.
+    fn live_tick(&mut self) -> Result<(), String> {
+        let voice_out = std::mem::take(&mut self.client.voice_out);
+        if self.client.stopped() && self.live.as_ref().is_some_and(|l| l.wanted && l.restart_at.is_none()) {
+            self.live_halt(); // Esc twice
+        }
+        let card = self.client.pending_confirm().is_some();
+        let Some(l) = &mut self.live else { return Ok(()) };
+        if !l.wanted {
+            return Ok(());
+        }
+        if l.restart_at.is_some_and(|at| Instant::now() >= at) && self.task.is_none() {
+            return self.live_connect();
+        }
+        let now = Instant::now();
+        // While a card is up the agent is silent, so it cannot answer itself.
+        if card {
+            if l.playing_until > now {
+                l.voice.flush();
+                l.playing_until = now;
+            }
+        } else if l.on {
+            for pcm in voice_out {
+                l.voice.play(&pcm);
+                l.playing_until = l.playing_until.max(now) + voice::duration(pcm.len());
+            }
+        }
+        let mic = match l.voice.read() {
+            Ok(mic) => mic,
+            Err(e) => return self.live_off(Some(e)),
+        };
+        if !l.on {
+            return Ok(());
+        }
+        let mut onset = false;
+        for chunk in mic.chunks(voice::CHUNK_BYTES) {
+            if l.muted {
+                if l.mute_tail == 0 {
+                    continue;
+                }
+                l.mute_tail = l.mute_tail.saturating_sub(chunk.len());
+                self.client.send_audio(&vec![0; chunk.len()])?;
+            } else if now < l.playing_until + ECHO_TAIL {
+                // Half duplex: the model never hears itself.
+                self.client.send_audio(&vec![0; chunk.len()])?;
+            } else {
+                if voice::loud(chunk) {
+                    onset |= l.spoke.is_none_or(|t| now - t > Duration::from_secs(1));
+                    l.spoke = Some(now);
+                }
+                self.client.send_audio(chunk)?;
+            }
+        }
+        let recent = |t: Option<Instant>, within| t.is_some_and(|t| now - t < within);
+        let active = recent(l.spoke, AFTER_SPEECH) || recent(l.acted, AFTER_ACTION);
+        let every = Duration::from_millis(if onset { 300 } else { 1000 });
+        let due = l.frame.is_none_or(|t| now - t >= every);
+        // A running task captures its own frames.
+        if self.task.is_none() && due && (active || l.frame.is_none()) {
+            l.frame = Some(now);
+            match self.client.capture_once() {
+                Ok(true) => {
+                    if onset {
+                        self.log_timing("print", now.elapsed());
+                    }
+                }
+                Ok(false) => return self.live_off(Some("nothing to capture".into())),
+                Err(e) => return self.live_off(Some(format!("cannot capture the screen: {e}"))),
+            }
+        }
+        Ok(())
+    }
+
+    fn log_timing(&self, stage: &str, took: Duration) {
+        let Some(path) = &self.timing else { return };
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+        if let Ok(mut f) = file {
+            let _ = writeln!(f, "cliente {at} · {stage} {} ms", took.as_millis());
         }
     }
 
@@ -299,8 +579,7 @@ impl<T: Transport> Ipc<T> {
         }
         match (self.connect)(self.mode) {
             Ok((client, created)) => {
-                self.client = client;
-                self.lines.clear();
+                self.replace(client);
                 self.ready(created);
                 Ok(true)
             }
@@ -321,12 +600,18 @@ impl<T: Transport> Ipc<T> {
         self.client.stop_all()?;
         self.report();
         self.finish(Status::Stopped);
+        self.live_halt();
         Ok(())
     }
 
     /// The window is gone or quitting.
     pub fn close(&mut self) {
-        if self.task.take().is_some() || self.client.pending_confirm().is_some() {
+        let listening = self.live_wanted();
+        if let Some(l) = &mut self.live {
+            l.wanted = false;
+            l.voice.stop();
+        }
+        if self.task.take().is_some() || self.client.pending_confirm().is_some() || listening {
             let _ = self.client.stop_all();
         }
         let _ = self.client.release_input();
@@ -350,6 +635,12 @@ impl<T: Transport> Ipc<T> {
 
     /// Turn what the session collected into events.
     fn report(&mut self) {
+        if !self.client.results.is_empty()
+            && let Some(l) = &mut self.live
+        {
+            l.acted = Some(Instant::now());
+            l.frame = None; // the next action waits for a frame taken after this one
+        }
         for r in std::mem::take(&mut self.client.results) {
             let line = self.lines.remove(&r.cmd_id).unwrap_or_default();
             self.out.push(Event::Command {
@@ -373,7 +664,8 @@ impl<T: Transport> Ipc<T> {
     pub fn tick(&mut self, wait: Duration) -> Result<(), String> {
         // Checked here, right after the input was read: a command that takes
         // long to post is not the window being silent.
-        if self.task.is_some() && self.last_heard.elapsed() > self.limits.silence {
+        if (self.task.is_some() || self.live_wanted()) && self.last_heard.elapsed() > self.limits.silence {
+            self.live_off(None)?; // nobody is there to see or stop it
             return self.abort("window_silent", "the window stopped answering");
         }
         self.client.poll_user()?;
@@ -409,8 +701,35 @@ impl<T: Transport> Ipc<T> {
                 ("Waiting for you", Some(_)) => self.set_state(State::Pausado),
                 // The brain ended the task without saying how.
                 ("Listening" | "Paused", Some(t)) if t.id.is_some() => ended = Some(Status::Stopped),
+                // A live action has no task; show what the brain is doing.
+                ("Thinking", None) if self.live_wanted() => self.set_state(State::Pensando),
+                ("Working", None) if self.live_wanted() => self.set_state(State::Agindo),
+                ("Waiting for you", None) if self.live_wanted() => self.set_state(State::Pausado),
+                ("Listening" | "Paused", None) if self.live_wanted() => self.set_state(State::Ocioso),
                 _ => {}
             },
+            Some(BrainEvent::LiveState(s)) => {
+                // A restart is pending: this is the old session ending.
+                if self.live.as_ref().is_some_and(|l| l.wanted && l.restart_at.is_none()) {
+                    if s.on {
+                        if let Some(l) = &mut self.live {
+                            l.on = true;
+                        }
+                        self.live_event(None);
+                    } else {
+                        self.live_off(Some(s.error.unwrap_or_else(|| "the voice session ended".into())))?;
+                    }
+                }
+            }
+            Some(BrainEvent::LiveTranscript(t)) if self.live_wanted() => self.out.push(Event::Transcript {
+                role: t.role,
+                text: t.text,
+                r#final: t.is_final,
+            }),
+            Some(BrainEvent::LiveActivity(a)) if self.live_wanted() => self.out.push(Event::Activity {
+                who: a.who,
+                active: a.active,
+            }),
             _ => {}
         }
         self.report();
@@ -424,6 +743,7 @@ impl<T: Transport> Ipc<T> {
 
         self.client.expire_confirm()?;
         self.close_confirm();
+        self.live_tick()?;
         if let Some(p) = self.client.pending_confirm()
             && self.confirm_shown.as_ref() != Some(&p.id)
         {
@@ -478,6 +798,17 @@ fn read_lines(input: impl BufRead + Send + 'static) -> Receiver<String> {
 pub fn serve<T: Transport>(
     connect: Connect<T>,
     input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
+) -> i32 {
+    serve_with_voice(connect, None, None, input, output)
+}
+
+/// [`serve`] with a microphone and speaker for `live`, and a timing log.
+pub fn serve_with_voice<T: Transport>(
+    connect: Connect<T>,
+    voice: Option<Box<dyn Voice>>,
+    timing: Option<PathBuf>,
+    input: impl BufRead + Send + 'static,
     mut output: impl Write + Send + 'static,
 ) -> i32 {
     let (out_tx, out_rx) = channel::<String>();
@@ -499,6 +830,12 @@ pub fn serve<T: Transport>(
 
     let code = match Ipc::new(connect, Limits::default()) {
         Ok(mut ipc) => {
+            if let Some(voice) = voice {
+                ipc.set_voice(voice);
+            }
+            if let Some(path) = timing {
+                ipc.set_timing_log(path);
+            }
             let input = read_lines(input);
             let fatal = loop {
                 let step = loop {

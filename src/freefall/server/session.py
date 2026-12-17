@@ -241,6 +241,7 @@ class Session:
         # holds it, so its own live_act calls go through.
         self.acting = False
         self.acting_owner = None
+        self.confirming = 0  # confirmations on screen; Live starts nothing meanwhile
         self.current = None
         self.stopping = False
         self.stopped = set()
@@ -1318,6 +1319,8 @@ class Session:
         finally:
             self.acting, self.acting_owner = False, None
 
+    live_aim = ""  # what the next live line's pointer lands on (live/agent.py `_aim`)
+
     async def live_act(self, lines):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
 
@@ -1326,6 +1329,7 @@ class Session:
         click is in flight: both share `cmd_id`, the first acknowledgement is
         dropped, and the model retries an action that already ran.
         """
+        aim, self.live_aim = self.live_aim, ""
         with self.live_turn() as held:
             if not held:
                 return ["busy: another action is running (task stop to cancel it)"]
@@ -1334,7 +1338,7 @@ class Session:
                 return ["denied: " + DryRunOnly.MESSAGE]
             await self.fresh()
             try:
-                return await self.brain().raw(lines)
+                return await self.brain().raw(lines, aim=aim)
             finally:
                 await self.label("Listening")
 

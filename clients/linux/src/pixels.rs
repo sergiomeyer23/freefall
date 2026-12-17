@@ -188,7 +188,7 @@ pub fn to_canvas(rect: [f64; 4], region: [f64; 4], size: [u32; 2]) -> [i64; 4] {
 }
 
 /// Frames wider than this are scaled down before encoding.
-pub const MAX_FRAME_WIDTH: u32 = 1920;
+pub const MAX_FRAME_WIDTH: u32 = 1280;
 pub const JPEG_QUALITY: u8 = 70;
 
 #[cfg(test)]
